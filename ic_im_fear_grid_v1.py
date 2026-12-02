@@ -951,7 +951,7 @@ def fetch_score(signal_day: date, mode: str) -> dict[str, Any]:
     return _batch_observation(("baifenwei", signal_day, mode), lambda: _fetch_score_uncached(signal_day, mode))
 
 
-def _fetch_score_uncached(signal_day: date, mode: str) -> dict[str, Any]:
+def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str, Any]:
     started = datetime.now(BEIJING)
     if started.date() < SOURCE_POLICY_DATE:
         return _fetch_score_legacy(signal_day, mode, started)
@@ -961,7 +961,7 @@ def _fetch_score_uncached(signal_day: date, mode: str) -> dict[str, Any]:
     split_observed = started.date() >= date(2026, 11, 7)
     for name, url, limit in (("csv", CSV_URL, 1024 * 1024), ("page", PAGE_URL, 512 * 1024)):
         try:
-            raw = _bounded_get(url, limit)
+            raw = (read or _bounded_get)(url, limit)
             received = datetime.now(BEIJING)
             # A request that crosses the source-method cutover must identify
             # each response by when it actually arrived, not its start date.
