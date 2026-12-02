@@ -26,6 +26,9 @@ INTRADAY_FALLBACK_STATUS = "intraday_previous_session"
 CLOSE_FALLBACK_EFFECTIVE_DATE = date(2026, 10, 14)
 CLOSE_POLICY_REVISION = "ic_im_close_fear_previous_session_20261015_v1"
 CLOSE_FALLBACK_STATUS = "close_previous_session"
+SAME_DAY_REQUIRED_FROM = date(2026, 12, 2)
+CONFIRMED_PREOPEN = "confirmed_preopen"
+EXPIRED_PREOPEN = "expired_preopen_no_trade"
 ENTRY_MAX = 25.0
 EXIT_MIN = 50.0
 GRID_UNITS = 0.5
@@ -102,6 +105,46 @@ def _validation_clock() -> datetime:
     return datetime.now(BEIJING)
 
 
+def next_open_cutoff(day: date) -> datetime:
+    import poe_ic_im_mainline_v1_4_bot as strategy
+    next_day = strategy._roll_forward_exchange_day(day + timedelta(days=1), require_official=True)
+    return datetime.combine(next_day, time(9, 30), tzinfo=BEIJING)
+
+
+def validate_grid_resolution(signal: dict[str, Any], checked: datetime | None = None) -> None:
+    status = signal.get("grid_decision_status")
+    if status is None:
+        return
+    day = date.fromisoformat(str(signal["market_date"]))
+    cutoff = next_open_cutoff(day)
+    recorded = datetime.fromisoformat(signal["grid_decision_recorded_at"])
+    original_finished = datetime.fromisoformat(signal["signal_generated_at"])
+    if (day < SAME_DAY_REQUIRED_FROM or signal.get("close_confirmed") is not True
+            or signal.get("grid_decision_deadline") != cutoff.isoformat()
+            or str(signal.get("next_trade_date")) != cutoff.date().isoformat()
+            or not re.fullmatch(r"[0-9a-f]{64}", str(signal.get("grid_pending_digest")))
+            or recorded.utcoffset() is None or original_finished.utcoffset() is None
+            or original_finished.astimezone(BEIJING).date() != day
+            or original_finished > recorded or recorded > (checked or _validation_clock())):
+        raise RuntimeError("盘前网格决议缺少信号日收盘原件、截止或真实时钟证明")
+    if status == EXPIRED_PREOPEN:
+        if (recorded < cutoff or signal.get("fear_greed_index") is not None
+                or signal.get("grid_target") != signal.get("grid_current")
+                or signal.get("grid_entry_source_target") != signal.get("grid_entry_source_current")
+                or signal.get("grid_action") != "HOLD" or signal.get("grid_transition_reason") != EXPIRED_PREOPEN):
+            raise RuntimeError("错过开盘只允许保留原网格及其来源")
+    elif status == CONFIRMED_PREOPEN:
+        started = datetime.fromisoformat(signal["fear_fetch_started_at"])
+        retrieved = datetime.fromisoformat(signal["fear_retrieved_at"])
+        if (started.utcoffset() is None or retrieved.utcoffset() is None
+                or started.astimezone(BEIJING).date() != cutoff.date()
+                or not started <= retrieved <= recorded < cutoff
+                or signal.get("fear_greed_index") is None or signal.get("fear_data_date") != str(day)):
+            raise RuntimeError("盘前恐慌决议超时或非本交易日对应原始值")
+    else:
+        raise RuntimeError("未知网格盘前决议状态")
+
+
 def validate_observation_clock(
     signal: dict[str, Any], *, validation_clock: datetime | None = None,
 ) -> None:
@@ -112,6 +155,8 @@ def validate_observation_clock(
         validate_source_evidence(signal, validation_clock=validation_clock)
         return
     day = date.fromisoformat(str(signal.get("market_date"))[:10])
+    if day >= SAME_DAY_REQUIRED_FROM:
+        raise RuntimeError("恐慌输入须按当前来源规则核验信号日原始读数")
     if day < INTRADAY_FALLBACK_EFFECTIVE_DATE:
         return
     status = signal.get("fear_data_status")
@@ -278,6 +323,8 @@ def publication_view(signal: dict[str, Any]) -> dict[str, Any]:
         validate_observation_clock(signal)
     except (TypeError, ValueError, RuntimeError):
         status = "invalid_observation_clock"
+    if status != "invalid_observation_clock" and signal.get("grid_decision_status") == EXPIRED_PREOPEN:
+        return view
     if flexible_source(signal) and status != "invalid_observation_clock" and signal.get("fear_greed_index") is not None:
         return view
     if status == INTRADAY_FALLBACK_STATUS:
@@ -328,8 +375,11 @@ def publication_view(signal: dict[str, Any]) -> dict[str, Any]:
         total_units_target_confirmed=False,
         signal_completeness="partial",
         incomplete_components=["grid", "total_futures"],
-        grid_unconfirmed_reason=signal.get("fear_unavailable_reason") or
-        "当日恐慌读数及上一交易日沿用值未核验；网格及完整总期货目标未确认",
+        grid_unconfirmed_reason=signal.get("fear_unavailable_reason") or (
+            f"信号日 {str(day)[:10]} 的恐慌读数尚待核验，网格及合计目标待确认。"
+            if date.fromisoformat(str(day)[:10]) >= SAME_DAY_REQUIRED_FROM else
+            "当日恐慌读数及上一交易日沿用值未核验；网格及完整总期货目标未确认"
+        ),
     )
     return view
 
@@ -750,8 +800,18 @@ def validate_source_evidence(signal: dict[str, Any], *, validation_clock: dateti
     """Independent consumer checks; missing page clocks are never fabricated."""
     if not flexible_source(signal):
         raise RuntimeError("恐贪取数修订身份无效")
+    validate_grid_resolution(signal, validation_clock)
+    if signal.get("grid_decision_status") == CONFIRMED_PREOPEN:
+        signal = {**signal, "signal_generated_at": signal["grid_decision_recorded_at"],
+                  "signal_generation_timing": "retrospective_replay"}
     day = date.fromisoformat(str(signal.get("market_date"))[:10])
     stamps = {}
+    if day >= SAME_DAY_REQUIRED_FROM and (
+        signal.get("fear_fallback_applied") is not False
+        or signal.get("fear_data_status") in {INTRADAY_FALLBACK_STATUS, CLOSE_FALLBACK_STATUS}
+        or (signal.get("fear_greed_index") is not None and signal.get("fear_data_date") != day.isoformat())
+    ):
+        raise RuntimeError("恐慌输入必须属于信号日，上一交易日读数不得参与网格判断")
     for key in ("fear_fetch_started_at", "fear_retrieved_at", "fear_page_updated_at", "signal_generated_at"):
         value = signal.get(key)
         if value is None and key in {"fear_page_updated_at", "signal_generated_at"}:
@@ -862,6 +922,10 @@ def validate_source_evidence(signal: dict[str, Any], *, validation_clock: dateti
         raise RuntimeError("恐贪来源最新日期非法")
     if selected == "page" and signal.get("fear_page_data_date") != data_day.isoformat():
         raise RuntimeError("网页单点数据日与选中值不符")
+    if (day >= SAME_DAY_REQUIRED_FROM and signal.get("close_confirmed") is True
+            and "page" in available and signal.get("fear_page_data_date") == day.isoformat()
+            and stamps["fear_page_updated_at"] <= datetime.combine(day, time(15), tzinfo=BEIJING)):
+        raise RuntimeError("当日网页仅有盘中更新，收盘网格须等待合格当日观察")
     carried = status in {CLOSE_FALLBACK_STATUS, INTRADAY_FALLBACK_STATUS}
     if type(signal.get("fear_fallback_applied")) is not bool or carried != signal.get("fear_fallback_applied"):
         raise RuntimeError("恐贪沿用状态与标识矛盾")
@@ -966,7 +1030,11 @@ def _fetch_score_uncached(signal_day: date, mode: str) -> dict[str, Any]:
     # Preserve the approved pre-close-page T-1 carry when the CSV contains it.
     preclose_page = (mode == "close" and page and page["latest"] == signal_day
                      and page["updated"] <= datetime.combine(signal_day, time(15), tzinfo=BEIJING))
-    if value is None or preclose_page:
+    if signal_day >= SAME_DAY_REQUIRED_FROM and preclose_page:
+        # The page explicitly dates this quote before the close. Preserve
+        # the existing close-quality gate while waiting for a new reading.
+        value, data_day, selected = None, None, None
+    elif signal_day < SAME_DAY_REQUIRED_FROM and (value is None or preclose_page):
         prior = previous_exchange_session(signal_day)
         prior_source = next((name for name in ("csv", "page") if name in sources and prior in sources[name]["values"]), None)
         if prior_source:
@@ -976,7 +1044,7 @@ def _fetch_score_uncached(signal_day: date, mode: str) -> dict[str, Any]:
             fallback.update(fear_fallback_applied=True, fear_previous_exchange_date=prior.isoformat(),
                             fear_fallback_reason="same_day_not_close_confirmed" if preclose_page else "same_day_not_published",
                             fear_fallback_timing="retrospective_replay" if fetched.date() > signal_day else "same_day_post_close" if mode == "close" else "intraday")
-    if close_unproven and not fallback["fear_fallback_applied"]:
+    if value is not None and close_unproven and not fallback["fear_fallback_applied"]:
         status = "same_day_unverified_close"
         warnings.append("未取得该读数的收盘后发布证明；按实际采集的当日观察值用于模型，不声称官网已确认收盘值。")
     if mode == "intraday" and (fetched.date() != signal_day or fetched.time() >= time(15)):
@@ -987,7 +1055,11 @@ def _fetch_score_uncached(signal_day: date, mode: str) -> dict[str, Any]:
         warnings.append("网页发布时间未取得，未核实收盘后发布证明。")
     if value is None:
         status = "unavailable"
-        warnings.append("没有当日或严格上一交易日的合格百分位读数；网格及合计目标未确认。")
+        warnings.append(
+            f"信号日 {signal_day} 的恐慌读数尚待核验，网格及合计目标待确认。"
+            if signal_day >= SAME_DAY_REQUIRED_FROM else
+            "没有当日或严格上一交易日的合格百分位读数；网格及合计目标未确认。"
+        )
     latest = sources[selected]["latest"] if selected else max((s["latest"] for s in sources.values()), default=None)
     observed_days = {signal_day}
     if csv_source:

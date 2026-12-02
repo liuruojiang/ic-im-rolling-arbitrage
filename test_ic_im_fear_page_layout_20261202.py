@@ -99,8 +99,12 @@ def test_formal_layout_matches_csv_on_previous_day_without_inventing_today(monke
     monkeypatch.setattr(feed, '_validation_clock', lambda: Clock.now(feed.BEIJING))
     monkeypatch.setattr(feed, '_bounded_get', lambda url, limit: csv if url == feed.CSV_URL else FORMAL.encode())
     result = feed._fetch_score_uncached(date(2026, 12, 2), 'intraday')
-    assert result['fear_greed_index'] == 37.60
-    assert result['fear_data_date'] == '2026-12-01'
-    assert result['fear_data_status'] == 'intraday_previous_session'
+    assert result['fear_greed_index'] is None
+    assert result['fear_data_date'] is None
+    assert result['fear_data_status'] == 'unavailable'
+    assert result['fear_fallback_applied'] is False
+    assert result['fear_csv_observations'] == {'2026-12-01': 37.60}
+    assert result['fear_page_data_date'] == '2026-12-01'
+    assert result['fear_page_value'] == 37.60
     assert result['fear_cross_validation'] == 'matched'
     assert result['fear_composite_reference']['value'] == 20.72

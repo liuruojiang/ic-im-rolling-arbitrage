@@ -75,3 +75,56 @@ def test_duplicate_legacy_page_card_is_rejected():
     raw = gzip.decompress((FIXTURE / 'page.html.gz').read_bytes())
     duplicate = '<p class="fg-stat-label">短期市场情绪</p><p class="fg-stat-value">18.97</p>'.encode()
     with pytest.raises(RuntimeError): feed._parse_page(raw + duplicate)
+
+
+@pytest.mark.parametrize("mode", ["close", "intraday"])
+def test_first_missing_session_waits_without_using_previous_reading(monkeypatch, mode):
+    # The original, human-verified Nov 9 capture only contains Nov 6.
+    # Replay this exact source either side of the policy boundary.
+    carried = real_feed(monkeypatch, mode)
+    monkeypatch.setattr(feed, "SAME_DAY_REQUIRED_FROM", date(2026, 11, 9))
+    pending = real_feed(monkeypatch, mode)
+    base = dict(market_date="2026-11-09", close_confirmed=mode == "close",
+                grid_current=.5, grid_target=0., grid_action="EXIT_GRID", total_units_target=1.)
+    assert pending["fear_greed_index"] is None and pending["fear_data_date"] is None
+    assert pending["fear_fallback_applied"] is False
+    assert pending["fear_latest_available_date"] == "2026-11-06"
+    assert pending["fear_data_status"] == "unavailable"
+    feed.validate_source_evidence({**base, **pending})
+    with pytest.raises(RuntimeError, match="上一交易日"):
+        feed.validate_source_evidence({**base, **carried})
+    for evidence in (carried, pending):
+        view = feed.publication_view({**base, **evidence})
+        assert (view["grid_action"], view["grid_target"], view["total_units_target"]) == (
+            "UNCONFIRMED", None, None)
+        assert view["grid_current"] == .5
+
+
+@pytest.mark.parametrize("has_signal_date", [True, False])
+def test_next_session_retry_requires_previous_signals_own_dated_row(monkeypatch, has_signal_date):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 3, 9, 10, tzinfo=tz)
+
+    def csv_only(url, limit):
+        if url != feed.CSV_URL:
+            raise RuntimeError("fixture supplies CSV only")
+        rows = b"date,fear_greed_index,short_term_sentiment\n2026-12-01,20.72,37.60\n"
+        return rows + (b"2026-12-02,21.30,22.00\n" if has_signal_date else b"")
+
+    monkeypatch.setattr(feed, "datetime", Clock)
+    monkeypatch.setattr(feed, "_bounded_get", csv_only)
+    signal = dict(market_date="2026-12-02", close_confirmed=True,
+                  signal_generated_at=Clock.now(feed.BEIJING).isoformat(),
+                  signal_generation_timing="retrospective_replay")
+    evidence = feed.fetch_score(date(2026, 12, 2), "close")
+    feed.validate_source_evidence({**signal, **evidence})
+    assert evidence["fear_fallback_applied"] is False
+    if has_signal_date:
+        assert evidence["fear_data_date"] == "2026-12-02"
+        assert evidence["fear_greed_index"] == 22
+        assert evidence["fear_data_status"] == "retrospective_replay"
+    else:
+        assert evidence["fear_greed_index"] is None
+        assert feed.publication_view({**signal, **evidence})["grid_action"] == "UNCONFIRMED"
