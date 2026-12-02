@@ -12,7 +12,7 @@ import json
 import math
 import re
 from datetime import date, datetime, time, timedelta
-from html import unescape
+from html.parser import HTMLParser
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -352,27 +352,127 @@ def _parse_page(page: bytes) -> tuple[date, float, datetime]:
 
 
 def _page_axes(page: bytes) -> dict[str, Any]:
-    html = unescape(page.decode("utf-8"))
-    days = re.findall(r'<p class="fg-stat-label">最新日期</p>\s*<p class="fg-stat-value"[^>]*>(\d{4}-\d{2}-\d{2})</p>', html)
-    updates = re.findall(r'<p class="fg-update">数据日 (\d{4}-\d{2}-\d{2}) · 更新 (\d{4}-\d{2}-\d{2} \d{2}:\d{2})</p>', html)
-    if len(days) != 1 or len(updates) != 1 or days[0] != updates[0][0]:
-        raise RuntimeError("恐贪指标页缺少唯一一致的数据日和更新时间")
+    # Only the server-rendered summary cards are publication evidence; script
+    # templates or provisional intraday labels cannot identify a formal day.
+    html = page.decode("utf-8")
+    offsets = [0] + [m.end() for m in re.finditer(r'\n', html)]
+
+    class SummaryParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.nodes = []
+            self.current = None
+            self.ignored = []
+
+        def absolute_offset(self):
+            line, column = self.getpos()
+            return offsets[line - 1] + column
+
+        def handle_starttag(self, tag, attrs):
+            if tag in {"script", "style", "template"}:
+                if self.current is not None and not self.ignored:
+                    self.current['plain'] = False
+                self.ignored.append(tag)
+            if self.ignored:
+                return
+            if tag == 'p':
+                class_attrs = [value or '' for name, value in attrs if name == 'class']
+                classes = set(token for value in class_attrs for token in value.split())
+                roles = classes & {'fg-stat-label', 'fg-stat-value', 'fg-update'}
+                relevant = bool(roles)
+                if relevant and (len(class_attrs) > 1 or len(roles) != 1):
+                    raise RuntimeError("恐贪指标卡 class 重复或角色冲突")
+                if self.current is not None:
+                    if relevant or self.current['relevant']:
+                        raise RuntimeError("恐贪指标卡段落嵌套")
+                self.current = dict(classes=classes, relevant=relevant, text=[],
+                                    plain=True, start=self.absolute_offset())
+            elif self.current is not None:
+                self.current['plain'] = False
+
+        def handle_data(self, data):
+            if not self.ignored and self.current is not None:
+                self.current['text'].append(data)
+
+        def handle_comment(self, data):
+            if not self.ignored and self.current is not None:
+                self.current['plain'] = False
+
+        def handle_endtag(self, tag):
+            if self.ignored:
+                if tag == self.ignored[-1]:
+                    self.ignored.pop()
+                return
+            if tag == 'p' and self.current is not None:
+                node = self.current
+                self.current = None
+                node['text'] = ''.join(node['text'])
+                node['end'] = html.find('>', self.absolute_offset()) + 1
+                self.nodes.append(node)
+            elif self.current is not None:
+                self.current['plain'] = False
+
+    parser = SummaryParser()
+    parser.feed(html)
+    parser.close()
+    if parser.current is not None and parser.current['relevant']:
+        raise RuntimeError("恐贪指标卡段落未结束")
+    nodes = parser.nodes
+
     def cards(label):
-        return re.findall(r'<p class="fg-stat-label">' + label + r'</p>\s*<p class="fg-stat-value[^\"]*"[^>]*>([^<]*)</p>', html)
-    short, main, old = cards("短期市场情绪"), cards("恐惧贪婪指数"), cards("最新指数值")
-    split = bool(short or main)
-    if split and old: raise RuntimeError("恐贪网页混合指标身份不明确")
-    def number(values, label):
+        matches = [i for i, node in enumerate(nodes)
+                   if 'fg-stat-label' in node['classes'] and node['text'] == label]
+        values = []
+        for i in matches:
+            node = nodes[i]
+            if i + 1 == len(nodes) or not node['plain']:
+                continue
+            value = nodes[i + 1]
+            if ('fg-stat-value' in value['classes'] and value['plain']
+                    and not html[node['end']:value['start']].strip()):
+                values.append(value['text'])
+        return len(matches), values
+
+    old_day_count, old_days = cards("最新日期")
+    formal_day_count, formal_days = cards("最新正式日期")
+    updates = [node for node in nodes if 'fg-update' in node['classes']]
+    old_updates = [node for node in updates if node['text'].startswith("数据日 ")]
+    formal_updates = [node for node in updates if node['text'].startswith("正式日终历史数据：")]
+    formal = bool(formal_day_count)
+    if (old_day_count + formal_day_count != 1 or len(old_updates) + len(formal_updates) != 1
+            or bool(formal_updates) != formal):
+        raise RuntimeError("恐贪指标页缺少唯一一致的数据日和更新时间")
+    days = formal_days if formal else old_days
+    update_node = (formal_updates if formal else old_updates)[0]
+    update = re.fullmatch((r'正式日终历史数据：' if formal else '') +
+                          r'数据日 (\d{4}-\d{2}-\d{2}) · 更新 (\d{4}-\d{2}-\d{2} \d{2}:\d{2})',
+                          update_node['text'])
+    if len(days) != 1 or not update_node['plain'] or update is None or days[0] != update.group(1):
+        raise RuntimeError("恐贪指标页缺少唯一一致的数据日和更新时间")
+
+    short = cards("短期市场情绪")
+    formal_short = cards("短期市场情绪（正式日终）")
+    main, old = cards("恐惧贪婪指数"), cards("最新指数值")
+    # An old layout and the new formal-day layout must not be blended.
+    if (formal and (short[0] or old[0])) or (not formal and formal_short[0]):
+        raise RuntimeError("恐贪网页混合指标身份不明确")
+    selected_short = formal_short if formal else short
+    split = formal or bool(selected_short[0] or main[0])
+    if split and old[0]:
+        raise RuntimeError("恐贪网页混合指标身份不明确")
+
+    def number(card, label):
+        count, values = card
         try:
-            if len(values) != 1: raise ValueError("缺少唯一指标卡")
+            if count != 1 or len(values) != 1: raise ValueError("缺少唯一指标卡")
             value = float(values[0])
             if not math.isfinite(value) or not 0 <= value <= 100: raise ValueError("读数非法")
             return value, None
         except (ValueError, TypeError) as exc:
             return None, label + ": " + str(exc)
-    legacy, legacy_error = number(short if split else old, "旧六项")
+    legacy, legacy_error = number(selected_short if split else old, "旧六项")
     composite, composite_error = number(main, "新增综合") if split else (None, None)
-    return dict(day=date.fromisoformat(days[0]), updated=datetime.strptime(updates[0][1], "%Y-%m-%d %H:%M").replace(tzinfo=BEIJING),
+    return dict(day=date.fromisoformat(days[0]), updated=datetime.strptime(update.group(2), "%Y-%m-%d %H:%M").replace(tzinfo=BEIJING),
                 legacy=legacy, composite=composite, legacy_error=legacy_error,
                 composite_error=composite_error, split=split)
 
