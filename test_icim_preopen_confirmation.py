@@ -10,6 +10,7 @@ import pytest
 import ic_im_fear_grid_v1 as feed
 import run_icim_preopen_confirmation as preopen
 import poe_ic_im_v1_4_state as state
+import run_ic_im_v1_4_github_digest as digest
 
 
 def test_preopen_window_uses_exchange_sessions_and_rejects_open():
@@ -148,3 +149,150 @@ def test_pending_real_ledger_other_legs_frozen(monkeypatch, tmp_path, decision):
     assert updated["products"] == next_session["products"]
     assert all(s["fear_data_date"] == "2026-10-21" and s["fear_greed_index"] == 37.27
                for s in updated["signals"].values())
+
+
+def test_consecutive_close_partials_and_preopen_authenticated_observation(monkeypatch, tmp_path):
+    """Use real frozen legs, simulate unavailable Fear, and run the native ledger/digest entrypoints."""
+    root = Path(__file__).parent / "tests/fixtures/icim_verified_ledger_20261021/journal"
+    day = date(2026, 10, 20)
+    now = datetime(2026, 10, 20, 20, 1, 47, tzinfo=feed.BEIJING)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(feed, "SAME_DAY_REQUIRED_FROM", day)
+    monkeypatch.setattr(feed, "datetime", Clock)
+    monkeypatch.setattr(state, "datetime", Clock)
+    monkeypatch.setattr(preopen, "datetime", Clock)
+    monkeypatch.setattr(digest, "datetime", Clock)
+    monkeypatch.setattr(feed, "_bounded_get", lambda *_: (_ for _ in ()).throw(
+        feed.requests.ConnectionError("controlled unavailable Fear")))
+    monkeypatch.setattr(feed, "fetch_jiu_reference", lambda *_: {})
+    monkeypatch.setenv("ICIM_REQUIRE_MIGRATION", "0")
+    store = state.StateStore(tmp_path / "state")
+    store.journal_dir.mkdir(parents=True)
+    for entry in sorted(root.glob("*.json"))[:18]:
+        shutil.copyfile(entry, store.journal_dir / entry.name)
+    shutil.copyfile(root / "000017-2026-10-19.json", store.latest_path)
+    old = store.load_latest()
+
+    def close_fixture(name):
+        return json.loads((root / name).read_text(encoding="utf8"))
+
+    first = close_fixture("000018-2026-10-20.json")
+    second = close_fixture("000019-2026-10-21.json")
+    partials = {}
+    for original in (first, second):
+        signal_day = date.fromisoformat(original["verified_day"])
+        now = min(datetime.fromisoformat(s["signal_generated_at"]) for s in original["signals"].values())
+        missing = feed._fetch_score_uncached(signal_day, "close")
+        raw = deepcopy(original["signals"])
+        for signal in raw.values():
+            for key in list(signal):
+                if key.startswith("fear_"):
+                    del signal[key]
+            signal.update(missing, grid_target=signal["grid_current"],
+                          grid_entry_source_target=signal["grid_entry_source_current"],
+                          grid_action="HOLD", grid_transition_reason="fear_unavailable",
+                          signal_complete=False, persistence_eligible=False)
+            signal["total_units_target"] = signal["core_units_target"] + signal["momentum_units_target"] + signal["grid_current"]
+            signal["total_units_change"] = signal["total_units_target"] - signal["total_units_current"]
+        partials[signal_day] = raw
+
+    def unavailable_query(self, query, clock, **kwargs):
+        return "native close with unavailable Fear", [], deepcopy(partials[clock.date()])
+
+    monkeypatch.setattr(digest.LedgerCoordinator, "execute_query", unavailable_query)
+    for original in (first, second):
+        signal_day = date.fromisoformat(original["verified_day"])
+        now = max(datetime.fromisoformat(s["signal_generated_at"]) for s in original["signals"].values()).replace(second=59)
+        out = tmp_path / signal_day.isoformat()
+        result = digest.build_artifacts(state_dir=store.root, out_dir=out, clock=now,
+                                       max_sessions=3, expected_market_date=str(signal_day))
+        current = store.load_latest()
+        pending = store.load_pending_fear(current, signal_day)
+        assert result["status"] == result["signal_completeness"] == "partial"
+        assert result["market_date"] == result["completed_day"] == str(signal_day)
+        assert result["verified_day"] == current["verified_day"] != str(signal_day)
+        assert result["digest"] == result["pending_fear_parent_digest"] == pending["parent_digest"] == current["digest"]
+        assert result["pending_fear_digest"] == pending["digest"]
+        assert set(result["incomplete_components"]) == {"IC.grid", "IC.total_futures", "IM.grid", "IM.total_futures"}
+        for product, signal in result["signals"].items():
+            assert signal["grid_target"] is None and signal["total_units_target"] is None
+            assert signal["grid_action"] == "UNCONFIRMED"
+            assert signal["core_units_target"] == original["signals"][product]["core_units_target"]
+        text = (out / result["report_file"]).read_text(encoding="utf8")
+        assert "# IC / IM 1.4 收盘网格待确认" in text
+        assert "本日尚未推进正式账本" in text
+        assert "历史模型补录" not in text
+        assert (out / "result.json").is_file()
+        if original is first:
+            assert current["digest"] == old["digest"]
+            # The first pending checkpoint does not prevent a newly complete
+            # same-day native close from being committed.
+            retry_root = tmp_path / "same_day_retry"
+            shutil.copytree(store.root, retry_root)
+
+            def qualified_query(self, query, clock, **kwargs):
+                self.store.append_confirmed_signals(self.store.load_latest(), first["signals"])
+                return "same-day recovered", [], deepcopy(first["signals"])
+
+            monkeypatch.setattr(digest.LedgerCoordinator, "execute_query", qualified_query)
+            complete = digest.build_artifacts(
+                state_dir=retry_root, out_dir=tmp_path / "same_day_complete",
+                clock=now, max_sessions=3, expected_market_date=str(signal_day))
+            assert complete["status"] == "ok" and complete["verified_day"] == str(signal_day)
+            assert "pending_fear_digest" not in complete and "incomplete_components" not in complete
+            assert state.StateStore(retry_root).load_latest()["products"] == first["products"]
+            monkeypatch.setattr(digest.LedgerCoordinator, "execute_query", unavailable_query)
+        else:
+            assert current["verified_day"] == first["verified_day"]
+            assert current["products"] == first["products"]
+            assert all(s["grid_decision_status"] == feed.EXPIRED_PREOPEN for s in current["signals"].values())
+
+    cutoff = feed.next_open_cutoff(date.fromisoformat(second["verified_day"]))
+    now = cutoff.replace(minute=20)
+    source = {k: v for k, v in second["signals"]["IC"].items() if k.startswith("fear_")}
+    source.update(fear_fetch_started_at=now.isoformat(), fear_retrieved_at=now.isoformat(),
+                  fear_data_status="retrospective_replay")
+    monkeypatch.setattr(feed, "fetch_score", lambda *_: pytest.fail("authenticated observation must not re-fetch"))
+    expired_root = tmp_path / "expired"
+    missing_root = tmp_path / "missing"
+    shutil.copytree(store.root, expired_root)
+    shutil.copytree(store.root, missing_root)
+    signal_day = date.fromisoformat(second["verified_day"])
+    missing_store = state.StateStore(missing_root)
+    original_path = missing_store.pending_fear_path(signal_day)
+    original_path.rename(original_path.with_suffix(".withheld"))
+    with pytest.raises(FileNotFoundError):
+        preopen.resume_preopen(missing_root, observed=source)
+    assert missing_store.load_latest()["digest"] == current["digest"]
+    with pytest.raises(ValueError):
+        preopen.expire_pending_after_open(expired_root)
+    with pytest.raises(RuntimeError):
+        preopen.resume_preopen(store.root, observed={**source, "fear_data_date": "2026-10-20"})
+    assert store.load_latest()["digest"] == current["digest"]
+    result = preopen.resume_preopen(store.root, observed=source)
+    assert result["status"] == "confirmed"
+    assert store.load_latest()["products"] == second["products"]
+    assert preopen.resume_preopen(store.root, observed={"bad": True})["status"] == "already_confirmed"
+    now = cutoff
+    with pytest.raises(ValueError):
+        preopen.resume_preopen(store.root, observed=source)
+    with pytest.raises(FileNotFoundError):
+        preopen.expire_pending_after_open(missing_root)
+    assert missing_store.load_latest()["digest"] == current["digest"]
+    expired = preopen.expire_pending_after_open(expired_root)
+    assert expired["status"] == "expired_no_trade"
+    expired_head = state.StateStore(expired_root).load_latest()
+    assert expired_head["digest"] == expired["digest"]
+    assert all(s["grid_decision_status"] == feed.EXPIRED_PREOPEN and
+               s["grid_current"] == s["grid_target"] and s["fear_greed_index"] is None
+               for s in expired_head["signals"].values())
+    assert preopen.expire_pending_after_open(expired_root)["status"] == "already_confirmed"
+    assert preopen.expire_pending_after_open(store.root)["status"] == "already_confirmed"
+    now = cutoff.replace(hour=15, minute=0)
+    with pytest.raises(ValueError):
+        preopen.expire_pending_after_open(expired_root)

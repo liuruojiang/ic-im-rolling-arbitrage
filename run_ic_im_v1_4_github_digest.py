@@ -165,8 +165,9 @@ def _execution_timing_lines(product: str, signal: dict[str, Any]) -> list[str]:
     """
     next_trade_day = signal.get("next_trade_date", "N/A")
     lines = [
-        "- 常规仓位（动量／网格）：今日收盘形成目标；仅在目标变化时，于 "
-        f"{next_trade_day} 开盘执行。",
+        (f"- 动量：今日收盘形成目标，若调整于 {next_trade_day} 开盘执行。网格须于该日09:30前确认；超时则原仓位延续。"
+         if signal.get("grid_target_confirmed") is False else
+         f"- 常规仓位（动量／网格）：今日收盘形成目标；仅在目标变化时，于 {next_trade_day} 开盘执行。"),
     ]
     if signal.get("roll_policy", {}).get("tenor") != "strict_quarter":
         lines.append(
@@ -211,11 +212,13 @@ def _put_contract_display(contract: Any, quantity: Any, *, no_contract: str) -> 
     return "N/A（数量非零但合约字段缺失）"
 
 
-def render_stored_close_report(latest: dict[str, Any]) -> str:
+def render_stored_close_report(
+    latest: dict[str, Any], *, pending: dict[str, Any] | None = None,
+) -> str:
     signals = latest.get("signals", {})
-    signal_day = date.fromisoformat(str(latest["verified_day"])[:10])
+    signal_day = date.fromisoformat(str(pending["signal_date"] if pending else latest["verified_day"])[:10])
     lines = [
-        "# IC / IM 1.4 收盘确认账本",
+        "# IC / IM 1.4 收盘网格待确认" if pending else "# IC / IM 1.4 收盘确认账本",
         "",
         f"本记录信号构建：`{signals.get('IC', {}).get('v14_build_id', 'N/A')}`；当前程序构建：`{strategy.BUILD_ID}`；网格参数版本：`{strategy.grid_policy_revision(signal_day)}`；IC动量版本：`{strategy.ic_momentum_policy_revision(signal_day)}`；IM/MOM120防抖版本：`{strategy.MOMENTUM_DEBOUNCE_POLICY_REVISION}`。",
         "卖Put展期规则：2026-09-25及以前信号最多成功展期一次；2026-09-26及以后信号每次满足条件可继续展期。本记录以逐腿信号版本为准。",
@@ -227,13 +230,19 @@ def render_stored_close_report(latest: dict[str, Any]) -> str:
         ("网格新版本：2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按冻结的入场来源分别在估值退出线或恐慌≥50退出。"
          if signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE else
          "网格版本：2026-09-15信号日起，IM恢复1.6进入/2.0退出、0.5倍，仅估值；IC保持0.5进入/1.0退出、0.5倍。此前信号保留当日规则。"),
-        "策略字段来自已通过SHA-256日志链校验的持久账本；9圈参考在报告采集时补充，不参与信号重算。",
+        ("本日独立策略腿来自与前序账本绑定的收盘待决原件；网格及合计目标尚未确认。"
+         if pending else "策略字段来自已通过SHA-256日志链校验的持久账本；9圈参考在报告采集时补充，不参与信号重算。"),
         "它是研究审计记录，不是账户持仓，也不会自动下单。",
         "",
         f"- 已核验日期：`{latest.get('verified_day', 'N/A')}`",
         f"- 账本序号：`{latest.get('sequence', 'N/A')}`",
         f"- 账本摘要：`{latest.get('digest', 'N/A')}`",
     ]
+    if pending:
+        lines.extend([
+            f"- 信号日：`{signal_day}`；待决原件摘要：`{pending['digest']}`",
+            "本日尚未推进正式账本。若下一交易日09:30前仍未完成网格决议，开盘保留原网格仓位与入场来源，待该日收盘重新判断。",
+        ])
     for product in PRODUCTS:
         raw_signal = signals[product]
         signal = (strategy.fear_grid.publication_view(raw_signal)
@@ -370,7 +379,9 @@ def render_stored_close_report(latest: dict[str, Any]) -> str:
                 *profit_detail,
                 *(
                     [
-                        "- 注：下方完整逐腿JSON保留哈希账本原始字段；其中核心Put的0→目标数量是内部身份迁移记录。恢复器会先按同合约同数量持仓对齐并清除待执行状态，因此不代表下一交易日开仓。"
+                        ("- 注：下方逐腿JSON来自收盘待决原件；" if pending else
+                         "- 注：下方完整逐腿JSON保留哈希账本原始字段；")
+                        + "其中核心Put的0→目标数量是内部身份迁移记录。恢复器会先按同合约同数量持仓对齐并清除待执行状态，因此不代表下一交易日开仓。"
                     ]
                     if identity_migration else []
                 ),
@@ -379,7 +390,7 @@ def render_stored_close_report(latest: dict[str, Any]) -> str:
                 f"- Put动作：`{signal.get('put_action', 'N/A')}`；"
                 f"Call动作：`{signal.get('call_action', 'N/A')}`",
                 "",
-                "<details><summary>完整逐腿JSON</summary>",
+                "<details><summary>逐腿JSON（网格及合计目标待确认）</summary>" if pending else "<details><summary>完整逐腿JSON</summary>",
                 "",
                 *(["**贴水字段口径：** `close_report_curve` 是新版收盘贴水的展示证据；"
                    "`quarter_spread` 及三项 `near_*_spread` 仅为原始兼容记录，交割日可能仍以当日交割合约为基准。"
@@ -425,18 +436,32 @@ def build_artifacts(
     coordinator = LedgerCoordinator(store)
     advanced = coordinator.catch_up_until_current(clock, max_sessions=max_sessions)
     health = coordinator.health(clock)
+    latest = store.load_latest()
+    pending = None
     if health.get("status") != "ok":
-        raise _ArtifactBuildError(
-            str(health.get("refresh_error") or "账本补写状态异常"),
-            getattr(coordinator, "last_refresh_diagnostic", None),
+        # The only incomplete close eligible for a partial report is the
+        # native same-session checkpoint with both non-grid legs confirmed.
+        # The head stays on its actual earlier day; this view never appends.
+        expected_error = f"RuntimeError: 补录 {completed_day} 尚未具备落账资格｜"
+        may_publish_pending = (
+            mode == "close" and completed_day == clock.date()
+            and completed_day >= strategy.fear_grid.SAME_DAY_REQUIRED_FROM
+            and str(latest["verified_day"]) < completed_day.isoformat()
+            and str(health.get("refresh_error") or "").startswith(expected_error)
+            and store.pending_fear_path(completed_day).is_file()
         )
-    if str(health.get("verified_day"))[:10] != completed_day.isoformat():
+        if not may_publish_pending:
+            raise _ArtifactBuildError(
+                str(health.get("refresh_error") or "账本补写状态异常"),
+                getattr(coordinator, "last_refresh_diagnostic", None),
+            )
+        pending = store.load_pending_fear(latest, completed_day)
+    if pending is None and str(health.get("verified_day"))[:10] != completed_day.isoformat():
         raise RuntimeError(
             "账本未追平最近完成交易日："
             f"verified={health.get('verified_day')} completed={completed_day}"
         )
 
-    latest = store.load_latest()
     if mode == "realtime":
         if strategy._market_phase(clock) != "盘中":
             raise RuntimeError("盘中实时邮件只能在连续交易时段生成")
@@ -468,16 +493,22 @@ def build_artifacts(
         publication_mode = "realtime"
         signal_day = clock.date()
     else:
-        observed = latest.get("signals", {})
-        validate_close_artifact(
-            completed_day=completed_day,
-            latest=latest,
-            observed=observed,
-        )
+        if pending is not None:
+            observed = pending["signals"]
+            if any(set(strategy.fear_grid.publication_view(s).get("incomplete_components", []))
+                   != {"grid", "total_futures"} for s in observed.values()):
+                raise RuntimeError("待决原件必须仅保留网格及合计目标未确认")
+        else:
+            observed = latest.get("signals", {})
+            validate_close_artifact(
+                completed_day=completed_day,
+                latest=latest,
+                observed=observed,
+            )
         reference = (strategy.fear_grid.fetch_jiu_reference(completed_day)
                      if datetime.now(strategy.BEIJING).date() >= strategy.fear_grid.SOURCE_POLICY_DATE else {})
         report_signals = {product: {**signal, **reference} for product, signal in observed.items()}
-        report = render_stored_close_report({**latest, "signals": report_signals})
+        report = render_stored_close_report({**latest, "signals": report_signals}, pending=pending)
         attachments = []
         report_name = "ic_im_v1_4_close_signal.md"
         publication_mode = "close_confirmed"
@@ -545,6 +576,11 @@ def build_artifacts(
     if incomplete:
         result["signal_completeness"] = "partial"
         result["incomplete_components"] = incomplete
+    if pending is not None:
+        if store.load_latest()["digest"] != latest["digest"]:
+            raise RuntimeError("待决报告生成期间前序账本已变，请重新查询")
+        result["pending_fear_digest"] = pending["digest"]
+        result["pending_fear_parent_digest"] = pending["parent_digest"]
     _atomic_write_text(
         out_dir / "result.json", json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     )
