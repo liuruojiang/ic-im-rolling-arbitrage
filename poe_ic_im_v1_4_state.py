@@ -329,10 +329,13 @@ def validate_replay_plan_evidence(signal: dict[str, Any]) -> None:
     if day < strategy.fear_grid.CLOSE_FALLBACK_EFFECTIVE_DATE:
         return
     replay = (signal.get("signal_generation_timing") == "retrospective_replay"
-              or signal.get("fear_data_status") == "retrospective_replay"
+              or (signal.get("fear_data_status") == "retrospective_replay"
+                  and signal.get("grid_decision_status") != strategy.fear_grid.CONFIRMED_PREOPEN)
               or signal.get("fear_fallback_timing") == "retrospective_replay"
               or any(datetime.fromisoformat(str(signal[field])).astimezone(strategy.BEIJING).date() > day
-                     for field in ("fear_retrieved_at", "signal_generated_at")
+                     for field in (("signal_generated_at",) if
+                         signal.get("grid_decision_status") == strategy.fear_grid.CONFIRMED_PREOPEN else
+                         ("fear_retrieved_at", "signal_generated_at"))
                      if signal.get(field) is not None))
     if not replay:
         return
@@ -403,7 +406,9 @@ def validate_fear_grid_signal(
     fear = signal.get("fear_greed_index")
     current = _finite_float(signal.get("grid_current"), f"{product}当前网格")
     target = _finite_float(signal.get("grid_target"), f"{product}目标网格")
-    if strategy.fear_grid.flexible_source(signal) and fear is None:
+    if signal.get("grid_decision_status") == strategy.fear_grid.EXPIRED_PREOPEN:
+        units, source, reason = current, signal.get("grid_entry_source_current"), strategy.fear_grid.EXPIRED_PREOPEN
+    elif strategy.fear_grid.flexible_source(signal) and fear is None:
         units, source, reason = current, signal.get("grid_entry_source_current"), "fear_unavailable"
     else:
         units, source, reason = strategy.fear_grid.transition(
@@ -1040,7 +1045,9 @@ def derive_next_anchors(
                          "fear_close_policy_revision", "fear_fallback_timing",
                          "fear_source_policy_revision", "fear_available_sources",
                          "fear_selected_source", "fear_cross_validation", "fear_page_data_date",
-                         "fear_page_value", "fear_csv_latest_date", "fear_csv_latest_value", "fear_csv_observations")
+                         "fear_page_value", "fear_csv_latest_date", "fear_csv_latest_value", "fear_csv_observations",
+                         "grid_decision_status", "grid_decision_deadline", "grid_decision_recorded_at",
+                         "grid_pending_digest")
         if any(signals["IC"].get(field) != signals["IM"].get(field) for field in shared_fields):
             raise RuntimeError("IC/IM恐慌数据来自不同版本，禁止共同写账")
     previous_day = current_anchors["IC"]["last_verified_day"]
@@ -1430,7 +1437,11 @@ def derive_next_anchors(
 
 
 class StateStore:
-    def __init__(self, root: str | os.PathLike[str] | None = None) -> None:
+    def __init__(self, root: str | os.PathLike[str] | None = None, *,
+                 journal_deadline: datetime | None = None) -> None:
+        if journal_deadline is not None and journal_deadline.utcoffset() is None:
+            raise ValueError("journal deadline requires a timezone")
+        self.journal_deadline = journal_deadline
         configured = root or os.environ.get(STATE_ENV)
         self.root = Path(configured) if configured else DEFAULT_STATE_DIR
         self.latest_path = self.root / "latest.json"
@@ -1484,6 +1495,11 @@ class StateStore:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
+            # The immutable journal is the transaction's commit point. After a
+            # successful append the latest pointer must finish even across cutoff.
+            if (self.journal_deadline is not None and path.parent == self.journal_dir
+                    and datetime.now(strategy.BEIJING) >= self.journal_deadline):
+                raise TimeoutError("已到开盘时刻，盘前网格复核未提交")
             os.replace(temporary, path)
         finally:
             if os.path.exists(temporary):
@@ -1503,6 +1519,83 @@ class StateStore:
             self._atomic_write(journal, record)
             self._atomic_write(self.latest_path, record)
             return record
+
+    def pending_fear_path(self, day: date) -> Path:
+        return self.root / "pending_fear" / (day.isoformat() + ".json")
+
+    def validate_pending_fear(self, pending, current, day):
+        if (pending.get("schema") != "icim_pending_fear_v1" or pending.get("signal_date") != str(day)
+                or pending.get("parent_digest") != current["digest"] or pending.get("digest") != _digest(pending)
+                or set(pending.get("signals", {})) != set(PRODUCTS)
+                or day != strategy._roll_forward_exchange_day(
+                    date.fromisoformat(current["verified_day"]) + timedelta(days=1), require_official=True)):
+            raise RuntimeError("盘前待复核原件与日期、前序账本或内容哈希不符")
+        for product, signal in pending["signals"].items():
+            if (signal.get("product") != product or str(signal.get("market_date")) != str(day)
+                    or signal.get("signal_complete") is not False or signal.get("persistence_eligible") is not False
+                    or signal.get("grid_decision_status") is not None or signal.get("fear_greed_index") is not None
+                    or signal.get("diagnostic_only") or signal.get("calendar_provisional")
+                    or signal.get("v14_action") == "HOLD_FAIL_CLOSED"
+                    or signal.get("input_evidence_status", "complete") != "complete"
+                    or signal.get("signal_generation_timing") != "close_confirmed"
+                    or signal.get("market_phase") != "收盘后" or signal.get("close_confirmed") is not True
+                    or signal.get("grid_transition_reason") != "fear_unavailable"
+                    or signal.get("grid_action") != "HOLD"
+                    or str(signal.get("signal_generated_at", ""))[:10] != str(day)
+                    or str(signal.get("fear_retrieved_at", ""))[:10] != str(day)):
+                raise RuntimeError(f"{product} 并非信号日当晚完成且仅缺恐慌的原生结果")
+            validate_delivery_values(signal, product, require_complete=False)
+
+    def save_pending_fear(self, current, day, signals):
+        pending = {"schema": "icim_pending_fear_v1", "signal_date": str(day),
+                   "parent_digest": current["digest"], "signals": _jsonable(signals)}
+        pending["digest"] = _digest(pending)
+        with self._exclusive_lock():
+            latest = self.load_latest()
+            self.validate_pending_fear(pending, latest, day)
+            path = self.pending_fear_path(day)
+            if path.exists():
+                self.load_pending_fear(current, day)
+                return
+            self._atomic_write(path, pending)
+
+    def load_pending_fear(self, current, day):
+        payload = json.loads(self.pending_fear_path(day).read_text(encoding="utf-8"))
+        self.validate_pending_fear(payload, current, day)
+        return payload
+
+    def resolve_pending_fear(self, current, day, *, observed=None):
+        pending = self.load_pending_fear(current, day)
+        cutoff = strategy.fear_grid.next_open_cutoff(day)
+        recorded = datetime.now(strategy.BEIJING)
+        status = strategy.fear_grid.CONFIRMED_PREOPEN if observed is not None else strategy.fear_grid.EXPIRED_PREOPEN
+        if observed is not None and self.journal_deadline != cutoff:
+            raise RuntimeError("盘前补齐须启用与目标交易日一致的提交截止")
+        if observed is not None and (observed.get("fear_greed_index") is None
+                or observed.get("fear_data_date") != str(day) or observed.get("fear_fallback_applied") is not False):
+            raise RuntimeError("盘前仍未取得信号日恐慌原始值，等待下一次复核")
+        signals = deepcopy(pending["signals"])
+        for product, signal in signals.items():
+            if observed is not None:
+                for field in tuple(signal):
+                    if field.startswith("fear_"):
+                        del signal[field]
+                signal.update({k: v for k, v in observed.items() if k.startswith("fear_")})
+                target, source, reason = strategy.fear_grid.transition(
+                    product, signal["grid_current"], signal["grid_entry_source_current"],
+                    signal["score"], signal["fear_greed_index"])
+                signal.update(grid_target=target, grid_entry_source_target=source, grid_transition_reason=reason,
+                              grid_action="ADD_GRID" if target > signal["grid_current"] else
+                              "EXIT_GRID" if target < signal["grid_current"] else "HOLD")
+            else:
+                signal["grid_transition_reason"] = status
+            target_total = signal["core_units_target"] + signal["momentum_units_target"] + signal["grid_target"]
+            signal.update(total_units_target=target_total, total_units_change=target_total - signal["total_units_current"],
+                          signal_complete=True, persistence_eligible=True, grid_decision_status=status,
+                          grid_decision_deadline=cutoff.isoformat(), grid_decision_recorded_at=recorded.isoformat(),
+                          grid_pending_digest=pending["digest"])
+            strategy.fear_grid.validate_grid_resolution(signal, recorded)
+        return self.append_confirmed_signals(current, signals)
 
     def load_latest(self) -> dict[str, Any]:
         try:
@@ -1544,6 +1637,29 @@ class StateStore:
             raise RuntimeError(f"Poe账本序号 {sequence} 超出当前日志范围")
         return self._load_sequence_record(sequence)
 
+    def recover_committed_successor(self, current, day):
+        """Finish the head update for an existing hash-bound append after a crash."""
+        with self._exclusive_lock():
+            head = self.load_latest()
+            sequence = current["sequence"] + 1
+            if head["digest"] != current["digest"]:
+                raise RuntimeError("待恢复原事务的前序账本已变")
+            path = self.journal_dir / f"{sequence:06d}-{day}.json"
+            if not path.is_file():
+                return None
+            existing = self._load_sequence_record(sequence)
+            if existing["previous_digest"] != current["digest"] or existing["verified_day"] != str(day):
+                raise RuntimeError("待恢复原事务父哈希或日期冲突")
+            written = datetime.fromisoformat(existing["updated_at"])
+            if (written.utcoffset() is None or (written >= strategy.fear_grid.next_open_cutoff(day)
+                    and not all(s.get("grid_decision_status") == strategy.fear_grid.EXPIRED_PREOPEN
+                                for s in existing["signals"].values()))):
+                raise RuntimeError("待恢复事务未能证明在开盘前已完成网格决策")
+            if _jsonable(derive_next_anchors(current, existing["signals"])) != existing["products"]:
+                raise RuntimeError("原事务持仓与其已保存的信号不一致")
+            self._atomic_write(self.latest_path, existing)
+            return existing
+
     def append_confirmed_signals(
         self, current: dict[str, Any], signals: dict[str, dict[str, Any]]
     ) -> dict[str, Any]:
@@ -1554,6 +1670,35 @@ class StateStore:
             return self._append_locked(current, signals)
 
     def _append_locked(self, current: dict[str, Any], signals: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        for product, signal in signals.items():
+            day = _as_day(signal["market_date"], "网格信号日")
+            if day < strategy.fear_grid.SAME_DAY_REQUIRED_FROM:
+                continue
+            status = signal.get("grid_decision_status")
+            if status is None:
+                if datetime.now(strategy.BEIJING).date() > day:
+                    raise RuntimeError("跨日网格必须由信号日原件按盘前确认或过期留仓接续")
+                continue
+            strategy.fear_grid.validate_grid_resolution(signal)
+            original = self.load_pending_fear(current, day)
+            if signal.get("grid_pending_digest") != original["digest"]:
+                raise RuntimeError("盘前决议未绑定原始待决报告")
+            mutable = {"signal_complete", "persistence_eligible", "grid_decision_status", "grid_decision_deadline",
+                       "grid_decision_recorded_at", "grid_pending_digest", "grid_transition_reason"}
+            if status == strategy.fear_grid.CONFIRMED_PREOPEN:
+                if self.journal_deadline != strategy.fear_grid.next_open_cutoff(day):
+                    raise RuntimeError("盘前确认缺少提交截止")
+                mutable.update({"grid_target", "grid_entry_source_target", "grid_action", "total_units_target",
+                                "total_units_change"})
+            def frozen(fields):
+                return {k: v for k, v in fields.items() if k not in mutable and not (
+                    status == strategy.fear_grid.CONFIRMED_PREOPEN and k.startswith("fear_"))}
+            if frozen(_jsonable(signal)) != frozen(original["signals"][product]):
+                raise RuntimeError("盘前恢复改变了冻结网格仓位、来源或其他策略字段")
+            target_total = signal["core_units_target"] + signal["momentum_units_target"] + signal["grid_target"]
+            if (not math.isclose(signal["total_units_target"], target_total, abs_tol=1e-12) or not math.isclose(
+                    signal["total_units_change"], target_total - signal["total_units_current"], abs_tol=1e-12)):
+                raise RuntimeError("盘前决议合计目标与逐腿仓位不符")
         anchors = derive_next_anchors(current, signals)
         signal_day = next(iter({signal["market_date"] for signal in signals.values()}))
         sequence = int(current["sequence"]) + 1
@@ -1573,6 +1718,8 @@ class StateStore:
         _validate_record(record)
         journal = self.journal_dir / f"{sequence:06d}-{record['verified_day']}.json"
         if journal.exists():
+            if self.journal_deadline is not None:
+                raise RuntimeError("盘前复核遇到既有未接续journal，请先核验原写入事务")
             existing = json.loads(journal.read_text(encoding="utf-8"))
             _validate_record(existing)
             if (
