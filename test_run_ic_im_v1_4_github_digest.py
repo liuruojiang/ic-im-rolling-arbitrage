@@ -258,8 +258,9 @@ def test_parameter_copy_matches_half_unit_grid(monkeypatch):
     strategy.ICIMMainlinesBot()._handle_params(("IC", "IM"))
     text = "".join(chunks)
     assert "0或0.5倍独立网格" in text
-    assert "IC 1.4" in text and "≤0.500 加0.5倍" in text
-    assert "IM 1.4" in text and "≤1.60 加0.5倍" in text
+    assert "IC 1.4" in text and "估值≤0.500或恐慌≤15" in text
+    assert "IM 1.4" in text and "估值≤0.90或恐慌≤15" in text
+    assert "连续2日低于0.85关闭" in text
     assert "3倍" in text
     assert "IV严格>30%" in text
     assert "q_delta05" in text
@@ -278,8 +279,10 @@ def test_delivery_identity_preserves_fix7_then_uses_fix9():
     assert "ic-seller-mom120-fix9" in digest.delivery_revision_for_signal_day(date(2026, 9, 29))
     assert "ic-seller-mom120-fix9" in strategy.v14_policy.FIX9_BUILD_ID
     assert "fear-grid25-50-fix10" in strategy.v14_policy.FIX10_BUILD_ID
-    assert "ic-csi500-abs40-fix11" in strategy.BUILD_ID
-    assert digest.delivery_revision_for_signal_day(date(2026, 10, 8)) == digest.DELIVERY_REVISION
+    assert "ic-csi500-abs40-fix11" in strategy.v14_policy.FIX11_BUILD_ID
+    assert strategy.BUILD_ID.endswith("-fix12")
+    assert digest.delivery_revision_for_signal_day(date(2026, 10, 8)) == digest.FIX11_DELIVERY_REVISION
+    assert digest.delivery_revision_for_signal_day(date(2026, 12, 3)) == digest.DELIVERY_REVISION
     assert strategy.v14_policy.FIX6_BUILD_ID.endswith("-fix6-nocall-repeatroll-iciv30-qdelta05")
 
 

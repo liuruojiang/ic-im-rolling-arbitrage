@@ -33,7 +33,8 @@ FIX6_DELIVERY_REVISION = "20260926-v14-coreput3x-fixedshort95-fix6-nocall-repeat
 FIX7_DELIVERY_REVISION = "20260928-v14-coreput3x-open-fix7-nocall-repeatroll-iciv30-qdelta05"
 FIX9_DELIVERY_REVISION = "20260929-v14-ordinary-put-open-ic-seller-mom120-fix9"
 FIX10_DELIVERY_REVISION = "20261008-v14-fear-grid25-50-fix10"
-DELIVERY_REVISION = "20261008-v14-ic-csi500-abs40-fix11"
+FIX11_DELIVERY_REVISION = "20261008-v14-ic-csi500-abs40-fix11"
+DELIVERY_REVISION = "20261203-v14-im-volume-seller-hedge-tight-grid-fix12"
 MODES = ("close", "realtime")
 
 
@@ -46,8 +47,10 @@ class _ArtifactBuildError(RuntimeError):
 
 
 def delivery_revision_for_signal_day(signal_day: date) -> str:
-    if signal_day >= strategy.v14_policy.IC_CSI500_EFFECTIVE_SIGNAL_DATE:
+    if signal_day >= strategy.v14_policy.FIX12_EFFECTIVE_SIGNAL_DATE:
         return DELIVERY_REVISION
+    if signal_day >= strategy.v14_policy.IC_CSI500_EFFECTIVE_SIGNAL_DATE:
+        return FIX11_DELIVERY_REVISION
     if signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE:
         return FIX10_DELIVERY_REVISION
     if signal_day >= strategy.v14_policy.ORDINARY_PUT_OPEN_EFFECTIVE_SIGNAL_DATE:
@@ -227,7 +230,8 @@ def render_stored_close_report(
         ("IC动量自2026-10-08信号日起用MA105/Mom24/W1.6、Abs40>0即时恢复；Abs两日恢复防抖关闭，6%基础NAV回撤门沿单条旧新拼接路径承接。"
          if signal_day >= strategy.IC_MOMENTUM_EFFECTIVE_SIGNAL_DATE else
          "IC动量沿用MA110/Mom24/W2、Abs20；自2026-09-16信号日起Abs20恢复须连续两日均>+1%。"),
-        ("网格新版本：2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按冻结的入场来源分别在估值退出线或恐慌≥50退出。"
+        ("网格新版本：" + strategy.FIX12_GRID_NOTE if strategy.v14_policy.fix12_active(signal_day) else
+         "网格新版本：2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按冻结的入场来源分别在估值退出线或恐慌≥50退出。"
          if signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE else
          "网格版本：2026-09-15信号日起，IM恢复1.6进入/2.0退出、0.5倍，仅估值；IC保持0.5进入/1.0退出、0.5倍。此前信号保留当日规则。"),
         ("本日独立策略腿来自与前序账本绑定的收盘待决原件；网格及合计目标尚未确认。"
@@ -540,6 +544,7 @@ def build_artifacts(
         "ic_momentum_policy_revision": strategy.ic_momentum_policy_revision(signal_day),
         "ic_momentum_effective_signal_date": strategy.IC_MOMENTUM_EFFECTIVE_SIGNAL_DATE.isoformat(),
         "grid_release_note": (
+            strategy.FIX12_GRID_NOTE if strategy.v14_policy.fix12_active(signal_day) else
             "2026-10-08信号日起：估值或恐慌≤25入单个0.5倍网格，按冻结来源分别由估值退出线或恐慌≥50退出；旧日规则不回写。"
             if signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE else
             "2026-09-15信号日起：IM恢复1.6进入/2.0退出、0.5倍，仅估值；IC保持0.5进入/1.0退出、0.5倍。此前信号保留当日规则，当前仓位以账本为准。"

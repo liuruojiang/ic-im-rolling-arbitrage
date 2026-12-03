@@ -55,6 +55,7 @@ def source_for_legacy_units(units: float) -> str:
 def transition(
     product: str, current_units: float, current_source: str,
     valuation_score: float, fear_score: float | None,
+    *, rule: dict[str, float] | None = None,
 ) -> tuple[float, str, str]:
     """Return next-open units, frozen entry source, and transition reason."""
     if product not in RULES:
@@ -70,10 +71,10 @@ def transition(
     if fear is not None and (not math.isfinite(fear) or not 0.0 <= fear <= 100.0):
         raise ValueError("invalid Fear/Greed score")
 
-    rule = RULES[product]
+    rule = rule if rule is not None else RULES[product]
     if current_units == 0.0:
         valuation_entry = valuation <= rule["entry"]
-        fear_entry = fear is not None and fear <= ENTRY_MAX
+        fear_entry = fear is not None and fear <= rule.get("fear_entry", ENTRY_MAX)
         if valuation_entry or fear_entry:
             source = ("both" if valuation_entry and fear_entry else
                       "valuation_only" if valuation_entry else "fear_only")
@@ -81,7 +82,7 @@ def transition(
         return 0.0, SOURCE_NONE, "hold_flat"
 
     valuation_exit = current_source in {"valuation_only", "both"} and valuation >= rule["exit"]
-    fear_exit = current_source in {"fear_only", "both"} and fear is not None and fear >= EXIT_MIN
+    fear_exit = current_source in {"fear_only", "both"} and fear is not None and fear >= rule.get("fear_exit", EXIT_MIN)
     if valuation_exit or fear_exit:
         reason = "both" if valuation_exit and fear_exit else "valuation" if valuation_exit else "fear"
         return 0.0, SOURCE_NONE, f"exit_{reason}"

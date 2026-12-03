@@ -9,6 +9,10 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
+FIX12_REPAIR_V4_MANIFEST = ROOT / 'docs/ic_im_fix12_adversarial_repair_20261203_v4_manifest.json'
+FIX12_REPAIR_V3_MANIFEST = ROOT / 'docs/ic_im_fix12_adversarial_repair_20261203_v3_manifest.json'
+FIX12_REPAIR_MANIFEST = ROOT / 'docs/ic_im_fix12_adversarial_repair_20261203_v2_manifest.json'
+FIX12_MANIFEST = ROOT / 'docs/ic_im_fix12_three_rules_20261203_v1_manifest.json'
 SAME_SESSION_V2_MANIFEST = ROOT / 'docs/ic_im_same_session_fear_20261202_v2_manifest.json'
 SAME_SESSION_MANIFEST = ROOT / 'docs/ic_im_same_session_fear_20261202_v1_manifest.json'
 FEAR_FORMAL_PAGE_MANIFEST = ROOT / 'docs/ic_im_fear_formal_page_20261202_v1_manifest.json'
@@ -25,7 +29,7 @@ EXPERT_MANIFEST = ROOT / 'docs/ic_im_expert_release_20261112_manifest.json'
 ROUND2_MANIFEST = ROOT / 'docs/ic_im_fear_source_round2_20261109_manifest.json'
 AUDIT_MANIFEST = ROOT / 'docs/ic_im_fear_source_adversarial_20261109_manifest.json'
 SPLIT_MANIFEST = ROOT / 'docs/ic_im_fear_source_split_20261109_manifest.json'
-MANIFEST = SAME_SESSION_V2_MANIFEST if SAME_SESSION_V2_MANIFEST.exists() else SAME_SESSION_MANIFEST if SAME_SESSION_MANIFEST.exists() else FEAR_FORMAL_PAGE_MANIFEST if FEAR_FORMAL_PAGE_MANIFEST.exists() else CLOSE_OBSERVATION_MANIFEST if CLOSE_OBSERVATION_MANIFEST.exists() else CLOSE_CURVE_MANIFEST if CLOSE_CURVE_MANIFEST.exists() else INDEX_BASIS_MANIFEST if INDEX_BASIS_MANIFEST.exists() else PRIOR_MASTER_MANIFEST if PRIOR_MASTER_MANIFEST.exists() else MONTHLY_OLD_LEG_MANIFEST if MONTHLY_OLD_LEG_MANIFEST.exists() else TENOR_MANIFEST if TENOR_MANIFEST.exists() else HELD_CLOSE_V2_MANIFEST if HELD_CLOSE_V2_MANIFEST.exists() else HELD_CLOSE_MANIFEST if HELD_CLOSE_MANIFEST.exists() else COMPAT_MANIFEST if COMPAT_MANIFEST.exists() else EXPERT_MANIFEST if EXPERT_MANIFEST.exists() else ROUND2_MANIFEST if ROUND2_MANIFEST.exists() else AUDIT_MANIFEST if AUDIT_MANIFEST.exists() else SPLIT_MANIFEST if SPLIT_MANIFEST.exists() else ROOT / 'docs/ic_im_daily_release_20261023_repairs_v3_r3_manifest.json'
+MANIFEST = FIX12_REPAIR_V4_MANIFEST if FIX12_REPAIR_V4_MANIFEST.exists() else FIX12_REPAIR_V3_MANIFEST if FIX12_REPAIR_V3_MANIFEST.exists() else FIX12_REPAIR_MANIFEST if FIX12_REPAIR_MANIFEST.exists() else FIX12_MANIFEST if FIX12_MANIFEST.exists() else SAME_SESSION_V2_MANIFEST if SAME_SESSION_V2_MANIFEST.exists() else SAME_SESSION_MANIFEST if SAME_SESSION_MANIFEST.exists() else FEAR_FORMAL_PAGE_MANIFEST if FEAR_FORMAL_PAGE_MANIFEST.exists() else CLOSE_OBSERVATION_MANIFEST if CLOSE_OBSERVATION_MANIFEST.exists() else CLOSE_CURVE_MANIFEST if CLOSE_CURVE_MANIFEST.exists() else INDEX_BASIS_MANIFEST if INDEX_BASIS_MANIFEST.exists() else PRIOR_MASTER_MANIFEST if PRIOR_MASTER_MANIFEST.exists() else MONTHLY_OLD_LEG_MANIFEST if MONTHLY_OLD_LEG_MANIFEST.exists() else TENOR_MANIFEST if TENOR_MANIFEST.exists() else HELD_CLOSE_V2_MANIFEST if HELD_CLOSE_V2_MANIFEST.exists() else HELD_CLOSE_MANIFEST if HELD_CLOSE_MANIFEST.exists() else COMPAT_MANIFEST if COMPAT_MANIFEST.exists() else EXPERT_MANIFEST if EXPERT_MANIFEST.exists() else ROUND2_MANIFEST if ROUND2_MANIFEST.exists() else AUDIT_MANIFEST if AUDIT_MANIFEST.exists() else SPLIT_MANIFEST if SPLIT_MANIFEST.exists() else ROOT / 'docs/ic_im_daily_release_20261023_repairs_v3_r3_manifest.json'
 
 
 def sha(path):
@@ -62,7 +66,7 @@ def main():
     assert sha(ROOT / 'docs/icim_historical_deselections_20261023.json') == manifest['historical_exclusion_registry_sha256']
     assert registered == json.loads((ROOT / 'docs/icim_historical_deselections_20261023.json').read_text(encoding='utf-8'))
     tests = manifest['required_local_tests']
-    expected_count = {'20261202-same-session-fear-v2':69, '20261202-same-session-fear-v1':69, '20261202-fear-formal-page-v1':67, '20261124-report-close-observation-v3':66, '20261124-report-close-curve-v2':65, '20261124-report-index-basis-v1':64, '20261123-previous-session-master-v1':63, '20261120-monthly-old-leg-digest-v1':62, '20261120-report-tenor-spreads-v1':61, '20261113-held-put-close-v2':59, '20261113-held-put-close-v1':59, '20261112-expert-review-v5-r3':56, '20261112-expert-review-v5-r2':56, '20261109-fear-source-round2-v3':49, '20261109-fear-source-adversarial-v2':49, '20261109-fear-source-split-v1':48, '20261023-redteam-repairs-v3-r3':47}[manifest['release']]
+    expected_count = {'20261203-fix12-adversarial-repair-v4':70, '20261203-fix12-adversarial-repair-v3':70, '20261203-fix12-adversarial-repair-v2':70, '20261203-fix12-three-rules-v1':70, '20261202-same-session-fear-v2':69, '20261202-same-session-fear-v1':69, '20261202-fear-formal-page-v1':67, '20261124-report-close-observation-v3':66, '20261124-report-close-curve-v2':65, '20261124-report-index-basis-v1':64, '20261123-previous-session-master-v1':63, '20261120-monthly-old-leg-digest-v1':62, '20261120-report-tenor-spreads-v1':61, '20261113-held-put-close-v2':59, '20261113-held-put-close-v1':59, '20261112-expert-review-v5-r3':56, '20261112-expert-review-v5-r2':56, '20261109-fear-source-round2-v3':49, '20261109-fear-source-adversarial-v2':49, '20261109-fear-source-split-v1':48, '20261023-redteam-repairs-v3-r3':47}[manifest['release']]
     assert len(tests) == len(set(tests)) == expected_count
     allowed = [node for node in registered if node.split('::', 1)[0] in tests]
     assert manifest['daily_gate_deselections'] == allowed

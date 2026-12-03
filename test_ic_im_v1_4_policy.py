@@ -79,7 +79,9 @@ def test_producer_identity_is_date_aware_for_append_only_history():
         policy.FIX9_BUILD_ID,
         policy.FIX9_RULE_REVISION,
     )
-    assert policy.identity_for_signal_day(date(2026, 10, 8)) == (
+    for day in (date(2026, 10, 8), date(2026, 12, 2)):
+        assert policy.identity_for_signal_day(day) == (policy.FIX11_BUILD_ID, policy.FIX11_RULE_REVISION)
+    assert policy.identity_for_signal_day(date(2026, 12, 3)) == (
         policy.BUILD_ID,
         policy.RULE_REVISION,
     )
