@@ -191,7 +191,15 @@ def _validate_record(record: dict[str, Any]) -> None:
     if not isinstance(parent_puts, int) or isinstance(parent_puts, bool) or parent_puts not in {0, 1, 2, 3, 4}:
         raise RuntimeError("IM父规则Put数量非法")
     im_route_state = str(im.get("v14_route_state", "future"))
-    if im_route_state == "future":
+    if v14_policy.fix12_active(im.get("last_verified_day")):
+        pending_core = (im.get("v14_ordinary_put_pending") or {}).get("legs", {}).get("core")
+        expected = (float(pending_core["old_qty"]) if pending_core
+                    else v14_policy.im_core_protection_target(im["last_verified_day"], parent_puts, im))
+        if not math.isclose(core_put, expected, abs_tol=1e-12):
+            raise RuntimeError("IM核心Put账本数量不符合现持/待执行规则")
+        if im_route_state != "future" and float(im.get("verified_call_contracts_normalized", 0.0)) != 0.0:
+            raise RuntimeError("IM卖Put/恢复状态必须关闭固定核心Call")
+    elif im_route_state == "future":
         if not math.isclose(core_put, 0.5 * parent_puts, abs_tol=1e-12):
             raise RuntimeError("IM核心Put数量不等于0.5倍父规则目标")
     elif core_put != 0.0 or float(im.get("verified_call_contracts_normalized", 0.0)) != 0.0:
@@ -414,6 +422,7 @@ def validate_fear_grid_signal(
         units, source, reason = strategy.fear_grid.transition(
             product, current, signal.get("grid_entry_source_current"),
             _finite_float(signal.get("score"), f"{product}估值分"), fear,
+            rule=strategy.grid_rule(product, day),
         )
     if target != units or signal.get("grid_entry_source_target") != source:
         raise RuntimeError(f"{product}恐慌网格目标或来源与规则不符")
@@ -440,6 +449,9 @@ def validate_v14_new_signal(
         raise RuntimeError(f"{product} v1.4信号缺少market_date")
     strategy.validate_calendar_authority(product, signal)
     expected_build_id, expected_rule_revision = v14_policy.identity_for_signal_day(market_date)
+    if product == "IM" and v14_policy.fix12_active(market_date):
+        if signal.get("im_volume_policy_revision") != strategy.IM_VOLUME_D_REVISION:
+            raise RuntimeError("IM成交量D规则修订身份不符")
     if signal.get("v14_profit_pending"):
         trigger_day = _as_day(signal.get("v14_profit_trigger_day"), "三倍兑现触发日")
         execution_day = _as_day(signal.get("v14_profit_execution_day"), "三倍兑现执行日")
@@ -548,7 +560,7 @@ def validate_v14_new_signal(
                 raise RuntimeError("IC独立核心Put数量与核心目标不一致")
         elif core_contract not in (None, "") or core_security not in (None, ""):
             raise RuntimeError("IC独立核心Put为零但保留合约身份")
-        if route != "future" and core_qty != 0:
+        if not v14_policy.core_protection_allowed(product, market_day, signal) and core_qty != 0:
             raise RuntimeError("IC卖Put/恢复状态禁止独立核心买Put")
     if route != "future":
         if not isinstance(signal.get("v14_cycle_id"), str) or not signal["v14_cycle_id"].strip():
@@ -557,7 +569,7 @@ def validate_v14_new_signal(
             raise RuntimeError(f"{product} v1.4活动周期缺少event id")
         if _option_number(signal.get("call_target_qty_normalized", 0.0), f"{product} Call数量") != 0:
             raise RuntimeError(f"{product}卖Put/恢复状态禁止固定核心Call")
-        if product == "IC":
+        if product == "IC" and not v14_policy.core_protection_allowed(product, market_date, signal):
             for field in ("core_put_target_delta", "put_target_core_qty"):
                 if _option_number(signal.get(field), f"IC {field}") != 0:
                     raise RuntimeError("IC卖Put/恢复状态禁止核心买Put")
@@ -643,12 +655,14 @@ def validate_im_option_values(signal: dict[str, Any]) -> None:
     parent = signal.get("v13_parent_puts_per_full_core")
     if not isinstance(parent, int) or isinstance(parent, bool) or parent not in {0, 1, 2, 3, 4}:
         raise RuntimeError("IM父规则Put数量非法")
-    route_state = str(signal.get("v14_route_state", "future"))
-    if route_state == "future":
-        if not math.isclose(float(signal["core_put_target_qty_normalized"]), 0.5 * parent, rel_tol=0.0, abs_tol=1e-12):
-            raise RuntimeError("IM核心Put目标不等于0.5倍父规则目标")
-    elif float(signal["core_put_target_qty_normalized"]) != 0.0:
-        raise RuntimeError("IM卖Put/恢复状态核心Put目标必须为0")
+    day = _as_day(signal.get("market_date"), "IM信号日")
+    expected = v14_policy.im_core_protection_target(day, parent, signal)
+    if not math.isclose(float(signal["core_put_target_qty_normalized"]), expected, rel_tol=0.0, abs_tol=1e-12):
+        if not v14_policy.fix12_active(day):
+            if signal.get("v14_route_state", "future") == "future":
+                raise RuntimeError("IM核心Put目标不等于0.5倍父规则目标")
+            raise RuntimeError("IM卖Put/恢复状态核心Put目标必须为0")
+        raise RuntimeError("IM核心Put目标不符合普通保护及卖方张数上限")
     validate_im_call_values(signal.get("call_target_qty_normalized", 0.0),
                             signal.get("call_target_contract"),
                             signal.get("call_target_expiry"), signal.get("call_target_strike"))
@@ -878,8 +892,15 @@ def validate_ordinary_put_plan(product: str, anchor: dict[str, Any],
                          float(anchor.get("verified_momentum_put_qty_normalized", 0)),
                          signal.get("momentum_put_target_contract"), float(signal.get("momentum_put_target_qty_normalized", 0))),
         }
+    next_day = _as_day(signal["next_trade_date"], "普通Put下一交易日") if v14_policy.fix12_active(signal_day) else None
+    cap_before_monthly = (product == "IM" and next_day is not None
+                          and v14_policy.im_seller_open_needs_cap_resize(signal, expected_legs["core"][1])
+                          and next_day == strategy._third_friday(next_day.year, next_day.month))
+    if cap_before_monthly:
+        held_contract, held_qty, _, _ = expected_legs["momentum"]
+        expected_legs["momentum"] = (held_contract, held_qty, held_contract, held_qty)
     profit_core = v14_policy.profit_core_reference(product, anchor, signal)
-    if signal.get("v14_route_state") != "future":
+    if not v14_policy.fix12_active(signal_day) and signal.get("v14_route_state") != "future":
         expected_legs["core"] = (None, 0.0, None, 0.0)
     elif profit_core is not None:
         contract, security_id, qty = profit_core
@@ -901,6 +922,13 @@ def validate_ordinary_put_plan(product: str, anchor: dict[str, Any],
             or set(plan["legs"]) != set(expected_legs)
         ):
             raise RuntimeError(f"{product}普通Put预选计划品种/日期/腿结构不一致")
+        old_contract, old_qty, new_contract, new_qty = expected_legs["core"]
+        keep_basis = product == "IM" and v14_policy.preserve_im_cap_basis(anchor, signal,
+            {"old_contract": old_contract, "old_qty": old_qty, "new_contract": new_contract, "new_qty": new_qty})
+        if plan.get("seller_cap_before_monthly", False) is not cap_before_monthly:
+            raise RuntimeError("普通Put计划的月度开盘卖方上限标记不符")
+        if plan.get("preserve_core_entry_basis", False) is not keep_basis:
+            raise RuntimeError("普通Put计划的卖方数量上限基准保留标记不符")
         for name, (old_contract, old_qty, new_contract, new_qty) in expected_legs.items():
             leg = plan["legs"][name]
             if (leg["old_contract"] != old_contract or leg["new_contract"] != new_contract
@@ -1284,11 +1312,9 @@ def derive_next_anchors(
             if current_momentum_contract != anchor.get("post_momentum_put_contract"):
                 raise RuntimeError("IM当前动量Put合约不等于账本锚点")
             route_state = str(signal.get("v14_route_state", "future"))
-            if route_state == "future":
-                if not math.isclose(core_put, 0.5 * parent_puts, abs_tol=1e-12):
-                    raise RuntimeError("IM核心Put目标不等于0.5倍父规则目标")
-            elif core_put != 0.0 or call_qty != 0.0:
-                raise RuntimeError("IM卖Put/恢复状态必须同步关闭核心Put与固定核心Call")
+            # Numeric core quantities were already checked against the date-aware route and cap.
+            if route_state != "future" and call_qty != 0.0:
+                raise RuntimeError("IM卖Put/恢复状态必须关闭固定核心Call")
             expected_momentum = strategy.im_put_policy.momentum_quantity(
                 signal["market_date"], signal.get("momentum_120"), next_weight,
                 0.5 * parent_puts,
@@ -1380,8 +1406,8 @@ def derive_next_anchors(
                     anchor[key] = deepcopy(prior_option_anchor[key])
                 else:
                     anchor.pop(key, None)
-            if signal.get("v14_route_state") != "future":
-                # Ordinary plans defer only the independent momentum leg.
+            if not v14_policy.fix12_active(signal_day) and signal.get("v14_route_state") != "future":
+                # Historical ordinary plans defer only the independent momentum leg.
                 # Keep the core exit already owned by the route transition.
                 if product == "IC":
                     momentum_qty = int(anchor["verified_momentum_put_qty"])
@@ -1404,7 +1430,7 @@ def derive_next_anchors(
                     )
                 anchor["v14_core_put_entry_premium"] = signal["v14_core_put_entry_premium"]
                 anchor["v14_core_put_profit3x_eligible"] = signal["v14_core_put_profit3x_eligible"]
-            elif product == "IM" and prior_option_anchor.get("v14_route_state") != "future":
+            elif not v14_policy.fix12_active(signal_day) and product == "IM" and prior_option_anchor.get("v14_route_state") != "future":
                 # The route has returned to futures, but its ordinary core Put
                 # remains a next-open intent. Parent counts describe holdings.
                 anchor["verified_parent_puts"] = int(2 * float(anchor["verified_core_put_qty_normalized"]))
@@ -1583,7 +1609,7 @@ class StateStore:
                 signal.update({k: v for k, v in observed.items() if k.startswith("fear_")})
                 target, source, reason = strategy.fear_grid.transition(
                     product, signal["grid_current"], signal["grid_entry_source_current"],
-                    signal["score"], signal["fear_greed_index"])
+                    signal["score"], signal["fear_greed_index"], rule=strategy.grid_rule(product, day))
                 signal.update(grid_target=target, grid_entry_source_target=source, grid_transition_reason=reason,
                               grid_action="ADD_GRID" if target > signal["grid_current"] else
                               "EXIT_GRID" if target < signal["grid_current"] else "HOLD")

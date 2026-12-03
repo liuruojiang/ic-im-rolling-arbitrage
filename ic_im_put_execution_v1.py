@@ -66,7 +66,8 @@ def require_due_openings(product: str, anchor: dict, signal: dict, day: date,
     if day < OPEN_EVIDENCE_EFFECTIVE_DATE:
         return
     ordinary = anchor.get("v14_ordinary_put_pending")
-    if ordinary and as_day(ordinary["execution_day"]) <= day and not monthly_priority:
+    if (ordinary and as_day(ordinary["execution_day"]) <= day
+            and (not monthly_priority or ordinary.get("seller_cap_before_monthly") is True)):
         if (signal.get("v14_ordinary_put_open_status") != "confirmed_open_research_price"
                 or not same_plan(signal.get("v14_ordinary_put_open_plan"), ordinary)):
             raise RuntimeError(f"{product} unresolved opening evidence: ordinary Put plan is still due")
@@ -145,7 +146,11 @@ def short_plan(product: str, signal: dict, anchor: dict, target: dict, action: s
         qty = float(anchor.get("v14_core_put_qty", 0) if product == "IC" else
                     anchor.get("verified_core_put_qty_normalized", 0))
         core = anchor.get("v14_core_put_contract") if product == "IC" else anchor.get("post_core_put_contract")
-        if qty > 0:
+        # FIX12 tracks any core-Put resize as an independent ordinary plan.
+        # Both plans still need their own verified prices on the same opening.
+        import ic_im_v1_4_policy as policy
+
+        if qty > 0 and not policy.fix12_active(signal["market_date"]):
             if not core:
                 raise RuntimeError("Short-Put plan lacks the protective core identity")
             required.append(dict(contract=core, security_id=anchor.get("v14_core_put_security_id")
@@ -202,6 +207,12 @@ def project_short_open(product: str, anchor: dict, event: dict, day: date) -> di
                           post_put_equivalent_units=.5*total)
         return result
     prices = checked_prices(plan, event["prices"], day)
+    if product == "IM":
+        import ic_im_v1_4_policy as policy
+
+        if (policy.fix12_active(plan["signal_day"])
+                and float(anchor.get("verified_core_put_qty_normalized", 0.)) > float(plan["new_qty"])):
+            raise RuntimeError("Short-Put opening requires its synchronized core-Put cap reduction")
     result = deepcopy(anchor)
     result["v14_short_put_entry_premium"] = prices[(plan["new_contract"], plan.get("new_security_id"), "option")]
     result["v14_short_put_entry_price_day"] = day
@@ -250,6 +261,13 @@ def project_profit_open(product: str, anchor: dict, event: dict, day: date) -> d
                       verified_core_put_qty_normalized=qty, verified_put_qty_normalized=qty+mom,
                       verified_total_put_qty_normalized=qty+mom, verified_parent_puts=int(2*qty),
                       post_core_put_equivalent_units=.5*qty, post_put_equivalent_units=.5*(qty+mom))
+    if product == "IM" and anchor.get("v14_route_state") == "short_put":
+        import ic_im_v1_4_policy as policy
+
+        if policy.fix12_active(plan["signal_day"]):
+            if qty > float(anchor["v14_short_put_qty_normalized"]):
+                raise RuntimeError("3x core Put exceeds the confirmed short-Put position")
+            result["verified_parent_puts"] = anchor["verified_parent_puts"]
     result["v14_core_put_entry_premium"] = prices[(plan["new_contract"], plan.get("new_security_id"), "option")]
     result["v14_core_put_profit3x_eligible"] = True
     result["v14_profit_pending"] = False

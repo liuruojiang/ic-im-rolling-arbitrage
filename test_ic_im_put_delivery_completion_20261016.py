@@ -36,6 +36,8 @@ def test_ledger_rejects_conflicting_confirmed_short_cost(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize('product', ['IC','IM'])
 def test_short_entry_closes_future_held_after_same_day_quarter_roll(monkeypatch,product):
+    # This probe verifies the historical synchronized close of the old core Put.
+    monkeypatch.setattr(bot.v14_policy, 'FIX12_EFFECTIVE_SIGNAL_DATE', date(2100, 1, 1))
     monkeypatch.setattr(bot.fear_grid,'EFFECTIVE_SIGNAL_DATE',date(2100,1,1))
     # This synthetic transition probe assumes calendar coverage to isolate the
     # post-roll contract invariant. Batch3 separately rejects real unverified

@@ -688,15 +688,21 @@ V13_GRID_RULES = {
     "IC": {"entry": 0.500, "exit": 1.000, "units": 0.5},
     "IM": {"entry": 1.600, "exit": 2.000, "units": 0.5},
 }
-GRID_POLICY_REVISION = "ic_im_or_fear25_paired_exit50_20261008_v1"
+GRID_POLICY_REVISION = "ic_im_or_fear15_paired_exit50_20261203_v1"
+FIX11_GRID_POLICY_REVISION = "ic_im_or_fear25_paired_exit50_20261008_v1"
+IM_VOLUME_D_REVISION = v14_policy.IM_VOLUME_D_REVISION
+FIX12_GRID_NOTE = ("2026-12-03信号日起，IC估值0.5/1.0、IM估值0.9/1.7、恐慌15/50；"
+                  "估值或恐慌入场，按入场来源配对退出，网格不单独买Put。")
 PREVIOUS_GRID_POLICY_REVISION = "ic_im_im_grid160_half_20260914_v1"
 IM_GRID_RESTORE_EFFECTIVE_DATE = date(2026, 9, 15)
 GRID_POLICY_EFFECTIVE_DATE = date(2026, 9, 14)
 
 
 def grid_policy_revision(signal_day: date) -> str:
-    if signal_day >= fear_grid.EFFECTIVE_SIGNAL_DATE:
+    if signal_day >= v14_policy.FIX12_EFFECTIVE_SIGNAL_DATE:
         return GRID_POLICY_REVISION
+    if signal_day >= fear_grid.EFFECTIVE_SIGNAL_DATE:
+        return FIX11_GRID_POLICY_REVISION
     if signal_day >= IM_GRID_RESTORE_EFFECTIVE_DATE:
         return PREVIOUS_GRID_POLICY_REVISION
     if signal_day >= GRID_POLICY_EFFECTIVE_DATE:
@@ -705,6 +711,9 @@ def grid_policy_revision(signal_day: date) -> str:
 
 
 def grid_rule(product: str, signal_day: date) -> dict[str, float]:
+    if signal_day >= v14_policy.FIX12_EFFECTIVE_SIGNAL_DATE:
+        rule = V13_GRID_RULES[product] if product == "IC" else {"entry": .9, "exit": 1.7, "units": .5}
+        return {**rule, "fear_entry": 15., "fear_exit": fear_grid.EXIT_MIN}
     if signal_day >= fear_grid.EFFECTIVE_SIGNAL_DATE:
         return {**V13_GRID_RULES[product], "fear_entry": fear_grid.ENTRY_MAX,
                 "fear_exit": fear_grid.EXIT_MIN}
@@ -2275,6 +2284,28 @@ def _validate_v13_ohlcv(product: str, frame: pd.DataFrame, clock: datetime) -> p
     return result
 
 
+def _im_volume_confirmation(ratios: pd.Series, placeholders: pd.Series,
+                            threshold: float) -> pd.Series:
+    """Warm D on real historical observations; an intraday placeholder adds no day."""
+    active = True
+    low_days = high_days = 0
+    decisions = []
+    for ratio, placeholder in zip(ratios, placeholders, strict=True):
+        if not placeholder:
+            if pd.isna(ratio):
+                active = True
+                low_days = high_days = 0
+            else:
+                low_days = low_days + 1 if ratio < threshold else 0
+                high_days = high_days + 1 if ratio >= threshold else 0
+                if active and low_days >= 2:
+                    active = False
+                elif not active and (high_days >= 5 or ratio >= 1.25):
+                    active = True
+        decisions.append(active)
+    return pd.Series(decisions, index=ratios.index, name="volume_pass", dtype=bool)
+
+
 def v13_momentum_schedule(
     product: str, close: pd.Series, ohlcv: pd.DataFrame | None = None
 ) -> pd.DataFrame:
@@ -2383,6 +2414,10 @@ def v13_momentum_schedule(
             volume_pass.loc[volume_placeholder] = volume_pass.shift(
                 1, fill_value=True
             ).loc[volume_placeholder]
+        from_fix12 = close.index >= pd.Timestamp(v14_policy.FIX12_EFFECTIVE_SIGNAL_DATE)
+        if from_fix12.any():
+            confirmed = _im_volume_confirmation(volume_ratio, volume_placeholder, float(rule["volume_ratio_threshold"]))
+            volume_pass = volume_pass.where(~from_fix12, confirmed)
         target = base_target.where(volume_pass, 0.0)
         score_hot_signal = (
             (score >= float(rule["hot_score_threshold"])) & target.gt(0.0)
@@ -6662,7 +6697,7 @@ def _held_ic_put_close_eligible(day, anchor):
         return False
     previous = _roll_backward_exchange_day(day - timedelta(days=1), require_official=True)
     qty = anchor.get("v14_core_put_qty")
-    if (anchor.get("last_verified_day") != previous or anchor.get("v14_route_state") != "future"
+    if (anchor.get("last_verified_day") != previous or not v14_policy.core_protection_allowed("IC", day, anchor)
             or isinstance(qty, bool) or not isinstance(qty, (int, float))
             or not math.isfinite(qty) or qty <= 0 or int(qty) != qty
             or not re.fullmatch(r"510500P[0-9]{4}M[0-9]{5}", str(anchor.get("v14_core_put_contract") or ""))
@@ -6682,7 +6717,7 @@ def _fetch_held_ic_put_daily_close_for_day(contract, security_id, day, anchor):
             or anchor.get("v14_core_put_contract") != contract
             or anchor.get("v14_core_put_security_id") != security_id
             or anchor.get("last_verified_day") != previous
-            or anchor.get("v14_route_state") != "future"):
+            or not v14_policy.core_protection_allowed("IC", day, anchor)):
         raise held_put_close.HeldPutCloseUnavailable("已持Put收盘备用范围、身份或真实时点不合格")
     expiry = _fourth_wednesday(2000 + int(match.group(1)), int(match.group(2)))
     _require_model_expiry_calendar(expiry, "已持IC Put收盘备用到期")
@@ -6984,7 +7019,7 @@ def _v14_prepare_profit_open_plan(product: str, signal: dict[str, Any], anchor: 
     """Select a new 3x core Put from signal-day closes, never tomorrow's chain."""
     day = signal["market_date"]
     if (day < v14_policy.PROFIT_OPEN_EFFECTIVE_SIGNAL_DATE or not signal.get("close_confirmed")
-            or signal.get("option_monthly_reset_due") or anchor.get("v14_route_state") != "future"
+            or signal.get("option_monthly_reset_due") or not v14_policy.core_protection_allowed(product, day, anchor)
             or anchor.get("v14_profit_pending") or not anchor.get("v14_core_put_profit3x_eligible")):
         return
     entry, mark = anchor.get("v14_core_put_entry_premium"), signal.get("v14_core_put_mark")
@@ -7038,7 +7073,8 @@ def _v14_ordinary_open_evidence(
                 "reason": f"需对 {execution_day} 执行 historical_replay，保留原计划和原执行日"}
     # A monthly reset is a same-day close event and has priority over a
     # preselected ordinary opening change on that date.
-    if market_date == _third_friday(market_date.year, market_date.month):
+    if (market_date == _third_friday(market_date.year, market_date.month)
+            and plan.get("seller_cap_before_monthly") is not True):
         return {"status": "closed_monthly_priority", "plan": plan}
     prices: list[dict[str, Any]] = []
     try:
@@ -7193,10 +7229,17 @@ def _v14_schedule_ordinary_put(product: str, signal: dict[str, Any], anchor: dic
                         old_security_id=None, old_qty=float(anchor.get("verified_momentum_put_qty_normalized", 0)),
                         new_contract=signal.get("momentum_put_target_contract"), new_security_id=None,
                         new_qty=float(signal.get("momentum_put_target_qty_normalized", 0)))
+    execution_day = signal["next_trade_date"]
+    cap_before_monthly = (product == "IM" and v14_policy.im_seller_open_needs_cap_resize(signal, core["old_qty"])
+                          and execution_day == _third_friday(execution_day.year, execution_day.month))
+    if cap_before_monthly:
+        # A seller opening cannot leave the old protection above its new cap
+        # until close. The independent momentum Put still follows monthly close.
+        momentum.update(new_contract=momentum["old_contract"], new_qty=momentum["old_qty"])
     legs = {"core": core, "momentum": momentum}
     profit_core = v14_policy.profit_core_reference(product, anchor, signal)
-    if signal.get("v14_route_state") != "future":
-        # The route owns the fixed-core switch. Only the independent momentum
+    if not v14_policy.fix12_active(day) and signal.get("v14_route_state") != "future":
+        # For historical plans the route owns the fixed-core switch. Only the independent momentum
         # Put uses an ordinary opening plan while that route is active.
         legs["core"] = dict(old_contract=None, old_security_id=None, old_qty=0.0,
                             new_contract=None, new_security_id=None, new_qty=0.0)
@@ -7228,6 +7271,10 @@ def _v14_schedule_ordinary_put(product: str, signal: dict[str, Any], anchor: dic
     else:
         plan["parent_puts"] = (int(2 * profit_core[2]) if profit_core is not None
                                else int(signal["v13_parent_puts_per_full_core"]))
+    if cap_before_monthly:
+        plan["seller_cap_before_monthly"] = True
+    if product == "IM" and v14_policy.preserve_im_cap_basis(anchor, signal, legs["core"]):
+        plan["preserve_core_entry_basis"] = True
     signal["v14_ordinary_put_pending"] = plan
     signal["v14_ordinary_put_plan_status"] = "scheduled_t_plus_1_open"
 
@@ -7305,6 +7352,10 @@ def _apply_v14_live_policy(
             short_identity_verified = True
         if product == "IC":
             _v14_ic_core_overlay(signal, anchor)
+            if v14_policy.fix12_active(signal["market_date"]):
+                contract, security, qty = _v14_ic_ordinary_core_target(signal)
+                signal.update(v14_core_put_contract=contract, v14_core_put_security_id=security,
+                              v14_core_put_qty=int(qty))
         _v14_prepare_lifecycle_evidence(product, signal, anchor, mo_quotes)
         mark, target_entry = _v14_option_mark(product, signal, mo_quotes)
         signal["v14_core_put_mark"] = mark
@@ -7361,8 +7412,7 @@ def _apply_v14_live_policy(
         # A new seller route has priority over a new 3x trigger. Only resolve
         # a 3x candidate when the pure policy actually waits for that input;
         # completed or committed lifecycle actions never repeat preselection.
-        if (projected.get("v14_action") == "HOLD"
-                and projected.get("v14_action_reason") == "profit3x_t_close_preselection_unavailable"):
+        if projected.get("v14_action_reason") == "profit3x_t_close_preselection_unavailable":
             _v14_prepare_profit_open_plan(product, signal, anchor, mo_quotes)
             projected = v14_policy.apply_policy(
                 product, signal, anchor, candidate=candidate, roll_candidate=roll_candidate
@@ -7742,6 +7792,7 @@ def _build_live_trade_signal(
             next_units, next_source, grid_reason = fear_grid.transition(
                 product, float(live["grid_current_units"]), current_source,
                 float(live["score"]), fear_evidence["fear_greed_index"],
+                rule=grid_rule(product, market_date),
             )
         if _now_beijing().date() >= fear_grid.SOURCE_POLICY_DATE:
             fear_evidence.update(_fear_reference_evidence(market_date))
@@ -8870,6 +8921,14 @@ def _build_live_trade_signal(
     _v14_schedule_ordinary_put(product, signal, LIVE_CONTINUATION_ANCHOR[product], opening)
     if product == "IC":
         _refresh_ic_put_text(signal, LIVE_CONTINUATION_ANCHOR[product])
+    elif v14_policy.fix12_active(market_date):
+        core_qty = signal["core_put_target_qty_normalized"]
+        momentum_qty = signal["momentum_put_target_qty_normalized"]
+        signal["put_target"] = (
+            f"核心 {core_qty:g}张 {signal.get('core_put_target_contract') or ''}；"
+            f"动量 {momentum_qty:g}张 {signal.get('momentum_put_target_contract') or ''}；"
+            f"合计 {core_qty + momentum_qty:g}张"
+        )
     # A monitor-only candidate must not contaminate an otherwise verified
     # delivery with a provisional expiry. Its existing N/A fallback is strict.
     monitor_token = _SIGNAL_CALENDAR_DIAGNOSTICS.set(None)
@@ -9207,7 +9266,8 @@ class ICIMMainlinesBot:
                    if header_maintenance
                    else "不是你的账户持仓；**下一交易日目标**不会自动下单。\n\n")
             )
-            msg.write("网格规则：2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按入场来源分别在估值退出线或恐慌≥50退出。此前信号保留当日规则。\n\n")
+            msg.write("网格规则：" + (FIX12_GRID_NOTE if v14_policy.fix12_active(_now_beijing().date()) else
+                      "2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按入场来源分别在估值退出线或恐慌≥50退出。此前信号保留当日规则。") + "\n\n")
             msg.write("恐慌口径：盘中及收盘均优先合格当日值；当日未发布时，只沿用正式上一交易日合格值，保留真实数据日。历史补录单列实际生成时间与回放标记。\n\n")
             per_product_budget = _signal_product_network_budget(len(products))
             for product in products:
@@ -9685,8 +9745,8 @@ class ICIMMainlinesBot:
                     )
                     msg.write("- 买Put：固定核心达到入场权利金3倍时，自2026-09-28信号日起T收盘预选合约、下一共同交易日开盘平旧买新；此前旧信号按T+1收盘旧规则。动量Put独立，不随核心兑现。\n")
                     msg.write("- 卖Put路由：2026-09-28及以前信号沿用原执行动量许可；自2026-09-29信号日起，固定核心处于估值0/1档、中证500价格指数MOM120非负且M+1约95%行权价Put IV严格>30%时，以q_delta05（每0.5倍核心袖初始总Delta 0.5，约合每1倍IC总Delta 0.25）切换；动量腿可为空仓，买Put两日防抖不作卖方准入条件。自2026-09-26信号日起，权利金衰减50%且新腿仍满足准入时可反复提前展期。\n")
-                    msg.write("- 卖Put或恢复路线期间固定核心买Put暂停；到期输出模型条件分支，不要求账户成交或交割回执。\n")
-                    msg.write("- 网格：≤0.500 加0.5倍，≥1.000 退出；新增腿不配Put。\n")
+                    msg.write("- FIX12：卖Put在途、承接ETF及恢复期货时按普通规则保护核心敞口；到期继续输出模型条件分支。\n")
+                    msg.write("- FIX12 网格：估值≤0.500或恐慌≤15入场；估值≥1.000或恐慌≥50按入场来源配对退出；网格不单独买Put。\n")
                     msg.write("- IC不卖Call。\n\n")
                 else:
                     msg.write("### IM 1.4\n\n")
@@ -9695,7 +9755,7 @@ class ICIMMainlinesBot:
                     )
                     msg.write(
                         "- 新过滤：信号日Score>=150则下一执行行清仓；"
-                        "Volume/MA160>=0.85才保留信号，160日暖机期放行。\n"
+                        "FIX12：Volume/MA160连续2日低于0.85关闭，连续5日达到0.85恢复，达到1.25可快速恢复；暖机期放行。\n"
                     )
                     msg.write(
                         f"- {im_put_policy.description(_now_beijing().date())}；约3个月，网格不配Put。\n"
@@ -9704,12 +9764,13 @@ class ICIMMainlinesBot:
                     msg.write("- 卖Put路由：固定核心处于估值0/1档、MOM120非负且M+1约95%行权价MO Put IV严格>35%时，切换为q3（规范化1.5张）；自2026-09-26信号日起，权利金衰减60%且新腿仍满足准入时可反复提前展期。\n")
                     msg.write("- 自2026-09-26信号日起IM不再卖Call；若旧模型腿仍在，目标为买回旧Call。此前信号仍按当时规则保留。\n")
                     msg.write("- IM父规则MOM120<0时最低3张；第4张只能由估值第4档产生。\n")
+                    msg.write("- FIX12：卖Put在途按普通规则买核心Put，规范化数量以实际存续卖方腿为上限；现金等待不新增核心保护。\n")
                     msg.write(
-                        "- 网格：≤1.60 加0.5倍，≥2.00 退出；新增腿不加Put或Call。\n"
+                        "- FIX12 网格：估值≤0.90或恐慌≤15入场；估值≥1.70或恐慌≥50按入场来源配对退出；网格不单独买Put。\n"
                     )
                     msg.write("- fix6不再执行D10/IV26开仓或5%救援。\n\n")
             msg.write(
-                "2026-10-08信号日起：估值或恐慌≤25入场单个0.5倍网格；"
+                "FIX12 自2026-12-03信号日起适用：估值或恐慌达到上述门槛时入场单个0.5倍网格；"
                 "入场时冻结来源，不叠加、不在持有中改来源。估值来源按各产品估值退出线，"
                 "恐慌来源按恐慌≥50退出；两者同时入场时任一对应退出条件触发即退出，"
                 "退出信号当天不重新入场。此前信号沿用当日旧规则。\n\n"

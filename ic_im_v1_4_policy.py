@@ -14,8 +14,12 @@ from typing import Any
 import ic_im_put_execution_v1 as put_execution
 
 
-BUILD_ID = "v1.4-20261008-r1-ic-csi500-abs40-fix11"
-RULE_REVISION = "ic_im_v1_4_ic_csi500_ma105_w16_abs40_static_20261008_v1"
+BUILD_ID = "v1.4-20261203-r1-im-volume-seller-hedge-tight-grid-fix12"
+RULE_REVISION = "ic_im_v1_4_im_volume_d_seller_hedge_tight_grid_20261203_v1"
+FIX12_EFFECTIVE_SIGNAL_DATE = date(2026, 12, 3)
+IM_VOLUME_D_REVISION = "im_volume_ma160_085_exit2_entry5_fast125_20261203_v1"
+FIX11_BUILD_ID = "v1.4-20261008-r1-ic-csi500-abs40-fix11"
+FIX11_RULE_REVISION = "ic_im_v1_4_ic_csi500_ma105_w16_abs40_static_20261008_v1"
 FIX10_BUILD_ID = "v1.4-20261008-r1-fear-grid25-50-fix10"
 FIX10_RULE_REVISION = "ic_im_v1_4_fear_grid25_50_20261008_v1"
 FIX9_BUILD_ID = "v1.4-20260929-r1-ordinaryput-open-ic-seller-mom120-fix9"
@@ -72,7 +76,52 @@ def identity_for_signal_day(value: date | str) -> tuple[str, str]:
         return FIX9_BUILD_ID, FIX9_RULE_REVISION
     if day < IC_CSI500_EFFECTIVE_SIGNAL_DATE:
         return FIX10_BUILD_ID, FIX10_RULE_REVISION
+    if day < FIX12_EFFECTIVE_SIGNAL_DATE:
+        return FIX11_BUILD_ID, FIX11_RULE_REVISION
     return BUILD_ID, RULE_REVISION
+
+def fix12_active(value: date | str | None) -> bool:
+    return value is not None and put_execution.as_day(value) >= FIX12_EFFECTIVE_SIGNAL_DATE
+
+
+def core_protection_allowed(product: str, day: date | str, state: dict[str, Any]) -> bool:
+    route = state.get("v14_route_state", "future")
+    if route == "future":
+        return True
+    if not fix12_active(day):
+        return False
+    if route == "short_put":
+        return not state.get("v14_settlement_pending")
+    return route == "recovery_future" or (product == "IC" and route == "assigned_etf")
+
+
+def im_core_protection_target(day: date | str, parent_qty: int, state: dict[str, Any]) -> float:
+    if not core_protection_allowed("IM", day, state):
+        return 0.
+    ordinary = .5 * parent_qty
+    if state.get("v14_route_state") == "short_put":
+        return min(ordinary, float(state["v14_short_put_qty_normalized"]))
+    return ordinary
+
+
+def im_seller_open_needs_cap_resize(signal: dict[str, Any], held_quantity: float) -> bool:
+    short_plan = signal.get("v14_short_put_open_pending")
+    return (fix12_active(signal.get("market_date")) and short_plan is not None
+            and held_quantity > float(short_plan["new_qty"]))
+
+
+def preserve_im_cap_basis(anchor: dict[str, Any], signal: dict[str, Any], core: dict[str, Any]) -> bool:
+    """An unchanged ordinary selection keeps its entry price when only the cap moves."""
+    return (
+        fix12_active(signal.get("market_date"))
+        and "short_put" in (anchor.get("v14_route_state"), signal.get("v14_route_state"))
+        and anchor.get("verified_parent_puts") == signal.get("v13_parent_puts_per_full_core")
+        and core["old_contract"] == core["new_contract"]
+        and min(core["old_qty"], core["new_qty"]) > 0
+        and not math.isclose(core["old_qty"], core["new_qty"], abs_tol=1e-12)
+        and bool(anchor.get("v14_core_put_profit3x_eligible"))
+    )
+
 
 PRODUCT_RULES = {
     "IC": {
@@ -211,14 +260,14 @@ def validate_extension(product: str, state: dict[str, Any]) -> None:
         raise RuntimeError(f"{product} profit pending lacks a trigger day")
     plan = state.get("v14_ordinary_put_pending")
     if plan is not None:
-        if bool(state.get("v14_profit_pending")) and route != "future":
-            raise RuntimeError(f"{product} ordinary Put plan conflicts with 3x plan outside future route")
         if not isinstance(plan, dict) or plan.get("product") != product or not isinstance(plan.get("legs"), dict):
             raise RuntimeError(f"{product} ordinary Put plan is malformed")
         trigger = date.fromisoformat(str(plan.get("signal_day"))[:10])
         execution = date.fromisoformat(str(plan.get("execution_day"))[:10])
         if trigger < ORDINARY_PUT_OPEN_EFFECTIVE_SIGNAL_DATE or execution <= trigger:
             raise RuntimeError(f"{product} ordinary Put plan date is invalid")
+        if state.get("v14_profit_pending") and not core_protection_allowed(product, trigger, state):
+            raise RuntimeError(f"{product} ordinary Put plan conflicts with 3x plan on an unprotected route")
         for name in ("core", "momentum"):
             leg = plan["legs"].get(name)
             if not isinstance(leg, dict):
@@ -234,13 +283,13 @@ def validate_extension(product: str, state: dict[str, Any]) -> None:
                     raise RuntimeError(f"{product} ordinary {name} Put {prefix} identity is invalid")
                 if product == "IC" and qty > 0 and not leg.get(f"{prefix}_security_id"):
                     raise RuntimeError("IC ordinary Put plan lacks security id")
-            if route != "future" and name == "core" and (
+            if not fix12_active(trigger) and route != "future" and name == "core" and (
                 float(leg["old_qty"]) != 0.0 or float(leg["new_qty"]) != 0.0
                 or any(leg.get(f"{side}_{field}") not in (None, "")
                        for side in ("old", "new") for field in ("contract", "security_id"))
             ):
                 raise RuntimeError(f"{product} non-future ordinary plan may only change momentum Put")
-        if route != "future" and product == "IC" and float(plan.get("core_delta", 0.0)) != 0.0:
+        if not core_protection_allowed(product, trigger, state) and product == "IC" and float(plan.get("core_delta", 0.0)) != 0.0:
             raise RuntimeError("IC non-future ordinary plan must not retain core protection Delta")
         if bool(state.get("v14_profit_pending")):
             core = plan["legs"]["core"]
@@ -286,6 +335,11 @@ def project_ordinary_open(product: str, anchor: dict[str, Any], plan: dict[str, 
     result = deepcopy(anchor)
     core, momentum = plan["legs"]["core"], plan["legs"]["momentum"]
     core_qty, momentum_qty = float(core["new_qty"]), float(momentum["new_qty"])
+    signal_day = plan["signal_day"]
+    if fix12_active(signal_day) and product == "IM" and anchor.get("v14_route_state") != "future":
+        expected = im_core_protection_target(signal_day, int(plan["parent_puts"]), anchor)
+        if not math.isclose(core_qty, expected, abs_tol=1e-12):
+            raise RuntimeError("ordinary core Put violates the current route or short-Put cap")
     if product == "IC":
         result.update(
             post_put_contract=momentum["new_contract"] or result.get("post_put_contract"),
@@ -317,7 +371,8 @@ def project_ordinary_open(product: str, anchor: dict[str, Any], plan: dict[str, 
             verified_total_put_qty_normalized=core_qty + momentum_qty,
             verified_parent_puts=int(plan["parent_puts"]),
         )
-    if core.get("changed"):
+    if core.get("changed") and not (product == "IM" and fix12_active(plan["signal_day"])
+                                    and plan.get("preserve_core_entry_basis") is True):
         if core_qty > 0:
             matches = [item for item in (prices or [])
                        if item.get("contract") == core["new_contract"]
@@ -534,6 +589,8 @@ def apply_policy(
     if execution_fixed:
         out["v14_execution_revision"] = put_execution.REVISION
     build_id, rule_revision = identity_for_signal_day(day)
+    if product == "IM" and fix12_active(day):
+        out["im_volume_policy_revision"] = IM_VOLUME_D_REVISION
     out.update(
         strategy_version="1.4",
         strategy_revision="r1",
@@ -659,7 +716,19 @@ def apply_policy(
     else:
         reason = permission_reason
 
-    if close_confirmed and route == "future":
+    protection_target_allowed = core_protection_allowed(product, day, target)
+    if fix12_active(day) and protection_target_allowed and target["v14_route_state"] != route:
+        for key in ("v14_core_put_entry_premium", "v14_core_put_profit3x_eligible"):
+            target[key] = deepcopy(state[key])
+    if product == "IM" and fix12_active(day) and protection_target_allowed and target["v14_route_state"] == "short_put":
+        qty = min(float(signal.get("core_put_target_qty_normalized", 0.0)),
+                  float(target["v14_short_put_qty_normalized"]))
+        out["core_put_target_qty_normalized"] = qty
+        out["total_put_target_qty_normalized"] = qty + float(signal.get("momentum_put_target_qty_normalized", 0.0))
+        if not math.isclose(qty, float(signal.get("core_put_current_qty_normalized", 0.0)), abs_tol=1e-12):
+            out.update(core_put_action="RESIZE_OR_ROLL", put_action="RESIZE_OR_ROLL")
+
+    if close_confirmed and (route == "future" or (fix12_active(day) and protection_target_allowed)):
         # The adapter owns the independently selected core leg.  Absorb its
         # identity before evaluating 3x so a zero core target cannot trigger
         # on a momentum-leg mark or on stale core cost basis.
@@ -692,14 +761,18 @@ def apply_policy(
     mark = signal.get("v14_core_put_mark")
     entry = target.get("v14_core_put_entry_premium")
     profit_hit = (
-        route == "future"
+        core_protection_allowed(product, day, state)
+        and protection_target_allowed
         and close_confirmed
         and bool(target.get("v14_core_put_profit3x_eligible"))
         and entry is not None and mark is not None
         and math.isfinite(float(mark))
         and float(mark) >= PROFIT_MULTIPLE * float(entry)
     )
-    if action == "HOLD" and close_confirmed and not monthly_priority and bool(target.get("v14_profit_pending")):
+    profit_action_allowed = action == "HOLD" or (
+        fix12_active(day) and action in {"WAIT_SHORT_PUT_ROLL", "HOLD_RECOVERY"}
+    )
+    if profit_action_allowed and close_confirmed and not monthly_priority and bool(target.get("v14_profit_pending")):
         reentry_premium = signal.get("v14_profit_reentry_entry_premium")
         execution_value = state.get("v14_profit_execution_day")
         execution_day = date.fromisoformat(str(execution_value)[:10]) if execution_value else None
@@ -728,10 +801,12 @@ def apply_policy(
             target["v14_profit_old_qty"] = target["v14_profit_reentry_qty"] = 0.0
         else:
             action, reason = "WAIT_CORE_PUT_PROFIT3X_REENTER", "reentry_not_confirmed"
-    elif action == "HOLD" and profit_hit and not monthly_priority:
+    elif profit_action_allowed and profit_hit and not monthly_priority:
         opening_rule = day >= PROFIT_OPEN_EFFECTIVE_SIGNAL_DATE
         selected = signal.get("v14_profit_plan_contract")
         selected_qty = signal.get("v14_profit_plan_qty")
+        if selected_qty is not None and product == "IM" and fix12_active(day) and target["v14_route_state"] == "short_put":
+            selected_qty = min(float(selected_qty), float(target["v14_short_put_qty_normalized"]))
         old_contract = signal.get("v14_core_put_contract") if product == "IC" else signal.get("core_put_current_contract")
         old_qty = signal.get("v14_core_put_qty") if product == "IC" else signal.get("core_put_current_qty_normalized")
         ready = (not opening_rule or (selected and selected_qty is not None and float(selected_qty) > 0
@@ -752,7 +827,7 @@ def apply_policy(
                 out["v14_profit_reentry_status"] = "scheduled_t_plus_1_open"
         else:
             reason = "profit3x_t_close_preselection_unavailable"
-    if close_confirmed and monthly_priority and target["v14_route_state"] == "future" and signal.get("v14_core_put_target_entry_premium"):
+    if close_confirmed and monthly_priority and protection_target_allowed and signal.get("v14_core_put_target_entry_premium"):
         target["v14_core_put_entry_premium"] = float(signal["v14_core_put_target_entry_premium"])
         target["v14_core_put_profit3x_eligible"] = True
         target["v14_profit_pending"] = False
@@ -769,7 +844,7 @@ def apply_policy(
         for key in ("v14_profit_old_contract", "v14_profit_old_security_id", "v14_profit_reentry_contract", "v14_profit_reentry_security_id"):
             target[key] = None
         target["v14_profit_old_qty"] = target["v14_profit_reentry_qty"] = 0.0
-    if target["v14_route_state"] != "future":
+    if not protection_target_allowed:
         if day >= PROFIT_OPEN_EFFECTIVE_SIGNAL_DATE:
             target["v14_profit_pending"] = False
             target["v14_profit_trigger_day"] = None
@@ -778,7 +853,7 @@ def apply_policy(
                 target[key] = None
             target["v14_profit_old_qty"] = target["v14_profit_reentry_qty"] = 0.0
         target.update(v14_core_put_contract=None, v14_core_put_security_id=None, v14_core_put_qty=0.0)
-    if target["v14_route_state"] != "future" or target.get("v14_profit_pending"):
+    if not protection_target_allowed or target.get("v14_profit_pending"):
         target["v14_ordinary_put_pending"] = None
     event_id = _event_id(product, signal, action, target.get("v14_short_put_contract"))
     if action not in {"HOLD", "WAIT_SHORT_PUT_ROLL", "HOLD_RECOVERY"}:
@@ -794,6 +869,11 @@ def apply_policy(
     if target["v14_route_state"] != "future":
         recovery_future = target["v14_route_state"] == "recovery_future"
         out["core_units_target"] = 0.5 if recovery_future else 0.0
+        if not recovery_future:
+            out["total_units_target"] = max(
+                0.0, float(out.get("total_units_target", 0.0)) - 0.5
+            )
+    if not protection_target_allowed:
         if product == "IC":
             out.update(
                 core_put_target_delta=0.0,
@@ -830,10 +910,6 @@ def apply_policy(
             out["put_action"] = (
                 "HOLD" if out["core_put_action"] == "HOLD" and out.get("momentum_put_action", "HOLD") == "HOLD"
                 else "RESIZE_OR_ROLL"
-            )
-        if not recovery_future:
-            out["total_units_target"] = max(
-                0.0, float(out.get("total_units_target", 0.0)) - 0.5
             )
     out["total_units_change"] = (
         float(out.get("total_units_target", 0.0))
