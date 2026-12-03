@@ -245,3 +245,212 @@ def test_core_profit_can_schedule_during_seller_roll_wait_or_futures_recovery(ro
     if route == "short_put":
         assert target["v14_roll_pending"] is True
 
+
+def repair_record(day, product, **changes):
+    record = old_fixture._record()
+    previous = bot._roll_backward_exchange_day(day - timedelta(days=1)).isoformat()
+    record["verified_day"] = previous
+    for symbol, anchor in record["products"].items():
+        anchor["last_verified_day"] = previous
+        if day >= date(2026, 12, 18):
+            anchor["post_core_contract"] = symbol + "2703"
+    record["products"][product].update(changes)
+    record["digest"] = state._digest(record)
+    return record
+
+
+def paired_signals(record, product, signal):
+    other = "IM" if product == "IC" else "IC"
+    anchors = state.anchors_from_record(record)
+    pair = {product: signal, other: old_fixture._signal(other, anchors[other], signal["market_date"])}
+    for symbol, value in pair.items():
+        value.setdefault("v14_opening_events", [])
+        token = bot._CALENDAR_POLICY_DAY.set(value["market_date"])
+        try:
+            sources = bot.require_signal_calendar(symbol, value)
+        finally:
+            bot._CALENDAR_POLICY_DAY.reset(token)
+        if sources:
+            value["calendar_source_evidence"] = {
+                "policy_revision": bot.state_council_calendar.REVISION,
+                "exchange_notice_verified": False, "sources": sources,
+            }
+    return pair
+
+
+@pytest.mark.parametrize("momentum", [False, True])
+def test_ic_three_x_uses_held_quantity_and_only_books_at_open(monkeypatch, momentum):
+    monkeypatch.setattr(bot.fear_grid, "EFFECTIVE_SIGNAL_DATE", date(2100, 1, 1))
+    record = repair_record(DAY, "IC", v14_route_state="short_put", v14_cycle_id="short",
+                           v14_last_event_id="seller-open", v14_short_put_contract="510500P2612M06500",
+                           v14_short_put_security_id="10011800", v14_short_put_qty_normalized=10.,
+                           v14_short_put_expiry="2026-12-23", v14_short_put_entry_premium=.4,
+                           v14_short_put_cost_basis="confirmed_dated_open",
+                           v14_short_put_entry_price_day="2026-12-02")
+    anchor = state.anchors_from_record(record)["IC"]
+    close = old_fixture._signal("IC", anchor, DAY, momentum=momentum, extra=dict(
+        put_target_core_qty=8, put_target_total_qty=11 if momentum else 8,
+        core_put_target_delta=.125, total_put_target_delta=.25 if momentum else .125,
+        v14_core_put_qty=8, v14_core_put_mark=1.3,
+        v14_profit_plan_contract="510500P2612M07000", v14_profit_plan_security_id="10012100",
+        v14_profit_plan_qty=8,
+    ))
+    assert close["v14_profit_old_qty"] == 14
+    assert close["v14_profit_reentry_qty"] == 8
+    assert bool(close["v14_ordinary_put_pending"]) is momentum
+    pair = paired_signals(record, "IC", close)
+    successor = state.derive_next_anchors(record, pair)["IC"]
+    assert successor["v14_core_put_qty"] == successor["verified_core_put_qty"] == 14
+    forged = deepcopy(pair)
+    forged["IC"]["v14_profit_old_qty"] = 8.
+    with pytest.raises(RuntimeError, match="3x plan|3倍兑现预选旧腿"):
+        state.derive_next_anchors(record, forged)
+
+
+@pytest.mark.parametrize("momentum", [False, True])
+def test_im_three_x_target_tier_moves_only_with_confirmed_open(monkeypatch, momentum):
+    import ic_im_put_execution_v1 as execution
+
+    monkeypatch.setattr(bot.fear_grid, "EFFECTIVE_SIGNAL_DATE", date(2100, 1, 1))
+    day = NEXT
+    execution_day = date(2026, 12, 7)
+    record = repair_record(day, "IM", **confirmed_im_seller_anchor())
+    im = record["products"]["IM"]
+    im.update(verified_parent_puts=2, verified_core_put_qty_normalized=1.,
+              verified_put_qty_normalized=1., verified_total_put_qty_normalized=1.,
+              post_core_put_equivalent_units=.5, post_put_equivalent_units=.5,
+              v14_core_put_entry_premium=400., v14_core_put_profit3x_eligible=True)
+    record["digest"] = state._digest(record)
+    anchor = state.anchors_from_record(record)["IM"]
+    close = old_fixture._signal("IM", anchor, day, momentum=momentum, extra=dict(
+        v13_parent_puts_per_full_core=4, core_put_target_qty_normalized=2.,
+        v14_core_put_mark=1200., v14_profit_plan_qty=2.,
+        v14_profit_plan_contract="MO2612-P-7000",
+    ))
+    assert close["v14_profit_reentry_qty"] == 1.5
+    if momentum:
+        assert close["v14_ordinary_put_pending"]["parent_puts"] == 2
+        for invalid in (0, 3, True, "2", None):
+            forged = deepcopy(close)
+            forged["v14_ordinary_put_pending"]["parent_puts"] = invalid
+            with pytest.raises(RuntimeError, match="父档"):
+                state.validate_ordinary_put_plan("IM", anchor, forged, day)
+    else:
+        assert close["v14_ordinary_put_pending"] is None
+    held = state.derive_next_anchors(record, paired_signals(record, "IM", close))["IM"]
+    assert held["verified_core_put_qty_normalized"] == 1.
+    assert held["verified_parent_puts"] == 2
+    if momentum:
+        ordinary = held["v14_ordinary_put_pending"]
+        held = policy.project_ordinary_open("IM", held, ordinary)
+        assert held["verified_core_put_qty_normalized"] == 1.
+        assert held["verified_parent_puts"] == 2
+    plan = execution.profit_plan("IM", held, execution_day)
+    prices = [{**row, "price_day": execution_day, "openprice": 90., "source": "controlled_open"}
+              for row in plan["required_quotes"]]
+    opened = execution.project_profit_open("IM", held,
+        {"plan": plan, "status": "confirmed_open_research_price", "prices": prices}, execution_day)
+    assert opened["verified_core_put_qty_normalized"] == 1.5
+    assert opened["verified_parent_puts"] == 4
+
+
+def test_ic_missing_settlement_freezes_only_core_and_blocks_a_forged_resize(monkeypatch):
+    monkeypatch.setattr(bot.fear_grid, "EFFECTIVE_SIGNAL_DATE", date(2100, 1, 1))
+    day = date(2026, 12, 23)
+    next_quarter = bot.quarter_roll.next_quarter
+    monkeypatch.setattr(bot.quarter_roll, "next_quarter", lambda product, listed, held, expiry:
+                        next_quarter(product, [*listed, product + "2706"], held, expiry))
+    record = repair_record(day, "IC", v14_route_state="short_put", v14_cycle_id="short",
+                           v14_last_event_id="seller-open", v14_short_put_contract="510500P2612M06500",
+                           v14_short_put_security_id="10011800", v14_short_put_qty_normalized=10.,
+                           v14_short_put_expiry=day.isoformat(), v14_short_put_entry_premium=.4,
+                           v14_short_put_cost_basis="confirmed_dated_open",
+                           v14_short_put_entry_price_day="2026-12-02",
+                           v14_core_put_contract="510500P2702M07500", verified_core_put_delta=.25,
+                           post_put_contract="510500P2702M07400")
+    record["products"]["IM"].update(post_put_contract="MO2703-P-7200", post_core_put_contract="MO2703-P-7200")
+    record["digest"] = state._digest(record)
+    anchor = state.anchors_from_record(record)["IC"]
+    close = old_fixture._signal("IC", anchor, day, momentum=True, extra=dict(
+        put_target_core_qty=0, put_target_total_qty=3, core_put_target_delta=0.,
+        total_put_target_delta=.125, v14_core_put_qty=0, v14_core_put_mark=1.3,
+    ))
+    assert close["v14_settlement_pending"] is True
+    assert close["put_target_core_qty"] == 14
+    assert close["v14_ordinary_put_pending"]["legs"]["momentum"]["changed"] is True
+    assert close["v14_ordinary_put_pending"]["legs"]["core"]["changed"] is False
+    pair = paired_signals(record, "IC", close)
+    assert state.derive_next_anchors(record, pair)["IC"]["v14_core_put_qty"] == 14
+    forged = deepcopy(pair)
+    forged["IC"]["v14_core_put_entry_premium"] = 1.
+    with pytest.raises(RuntimeError, match="结算待证"):
+        state.derive_next_anchors(record, forged)
+
+
+def test_seller_and_profit_roll_lock_separate_plans_and_require_both_prices(monkeypatch):
+    from datetime import datetime
+    import ic_im_put_execution_v1 as execution
+
+    monkeypatch.setattr(bot.fear_grid, "EFFECTIVE_SIGNAL_DATE", date(2100, 1, 1))
+    day = NEXT
+    execution_day = date(2026, 12, 7)
+    record = repair_record(day, "IM", **confirmed_im_seller_anchor())
+    record["products"]["IM"].update(v14_core_put_entry_premium=400., v14_core_put_profit3x_eligible=True)
+    record["digest"] = state._digest(record)
+    anchor = state.anchors_from_record(record)["IM"]
+    signal = im_close(anchor, day, core_put_current_contract="MO2612-P-7200",
+                      v14_short_put_mark=20., v14_core_put_mark=1200.)
+    replacement = {**seller(), "contract": "MO2702-P-6500", "expiry": date(2027, 2, 19)}
+    mark_row = pd.DataFrame([dict(instrument=anchor["v14_short_put_contract"], lastprice=20.)])
+    mark_row.attrs.update(source="controlled_close", source_date=day)
+    monkeypatch.setitem(bot.LIVE_CONTINUATION_ANCHOR, "IM", anchor)
+    monkeypatch.setattr(bot, "_v14_im_short_put_candidate", lambda *args, **kwargs: replacement)
+    monkeypatch.setattr(bot, "_v14_option_mark", lambda *args: (1200., None))
+    monkeypatch.setattr(bot, "select_im_put_for_reset", lambda *args: {"instrument": "MO2612-P-7000"})
+    signal["put_reference_price"] = 7500.
+    close = bot._apply_v14_live_policy("IM", signal, mo_quotes=mark_row)
+    assert close["v14_action"] == "ROLL_SHORT_PUT"
+    assert close["v14_short_put_open_pending"]["new_contract"] == "MO2702-P-6500"
+    assert close["v14_profit_reentry_status"] == "scheduled_t_plus_1_open"
+    assert close["v14_profit_old_qty"] == close["v14_profit_reentry_qty"] == 1.5
+    full = old_fixture._signal("IM", anchor, day, candidate=replacement, extra=dict(
+        momentum_120=.1, valuation_puts_per_full_core=1,
+        v14_short_put_mark=20., v14_core_put_mark=1200.,
+        v14_profit_plan_qty=2., v14_profit_plan_contract="MO2612-P-7000",
+        v13_parent_puts_per_full_core=4, core_put_target_qty_normalized=2.,
+    ))
+    held = state.derive_next_anchors(record, paired_signals(record, "IM", full))["IM"]
+    assert held["post_core_put_contract"] == "MO2612-P-7200"
+    assert held["v14_profit_pending"] and held["v14_short_put_open_pending"]
+    monkeypatch.setitem(bot.LIVE_CONTINUATION_ANCHOR, "IM", held)
+    monkeypatch.setattr(bot, "_v14_committed_open_prices", lambda product, plan, day, *args:
+                        [{**row, "price_day": day, "openprice": 80. if "action" in plan else 90.,
+                          "source": "controlled_open"} for row in plan["required_quotes"]])
+    clock = datetime(2026, 12, 7, 18, tzinfo=bot.BEIJING)
+    events = bot._v14_project_committed_opens("IM", execution_day, clock, {})
+    assert [event["kind"] for event in events] == ["short_put", "profit3x"]
+    with pytest.raises(RuntimeError, match="profit3x plan is still due"):
+        execution.require_due_openings("IM", held, {"v14_opening_events": events[:1]}, execution_day, False)
+    opened = bot.LIVE_CONTINUATION_ANCHOR["IM"]
+    assert opened["v14_short_put_entry_premium"] == 80.
+    assert opened["v14_core_put_entry_premium"] == 90.
+    assert opened["verified_parent_puts"] == 4
+    assert not opened["v14_profit_pending"]
+
+
+def test_d_decimal_boundary_and_display_match_confirmed_state():
+    volumes = pd.Series([10_800_000.21] + [8_000_000.16] * 155 + [6_400_000.13] * 3 + [10_000_000.2])
+    raw = volumes / volumes.rolling(160).mean()
+    raw.iloc[-1] = 1.2499999999999998
+    fixed = bot._im_volume_confirmation_ratios(volumes, raw, 160, .85)
+    assert fixed.iloc[-1] == 1.25
+    for quantity, expected_side in ((10_000_000.199999, -1), (10_000_000.200001, 1)):
+        volumes.iloc[-1] = quantity
+        raw = volumes / volumes.rolling(160).mean()
+        observed = bot._im_volume_confirmation_ratios(volumes, raw, 160, .85).iloc[-1]
+        assert (observed - 1.25) * expected_side > 0.
+    low_active = bot._im_volume_status_text(dict(market_date=DAY, momentum_volume_ratio=.84, momentum_volume_pass=True))
+    high_closed = bot._im_volume_status_text(dict(market_date=DAY, momentum_volume_ratio=.90, momentum_volume_pass=False))
+    assert "0.840，D 成交量门禁放行" in low_active
+    assert "0.900，D 成交量门禁关闭" in high_closed
+

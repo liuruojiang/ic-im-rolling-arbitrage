@@ -925,6 +925,10 @@ def validate_ordinary_put_plan(product: str, anchor: dict[str, Any],
         old_contract, old_qty, new_contract, new_qty = expected_legs["core"]
         keep_basis = product == "IM" and v14_policy.preserve_im_cap_basis(anchor, signal,
             {"old_contract": old_contract, "old_qty": old_qty, "new_contract": new_contract, "new_qty": new_qty})
+        if product == "IM" and v14_policy.fix12_active(signal_day):
+            parent = plan.get("parent_puts")
+            if type(parent) is not int or parent != v14_policy.im_ordinary_plan_parent(anchor, signal, profit_core):
+                raise RuntimeError("IM普通Put计划父档与已核验持仓或收盘目标不符")
         if plan.get("seller_cap_before_monthly", False) is not cap_before_monthly:
             raise RuntimeError("普通Put计划的月度开盘卖方上限标记不符")
         if plan.get("preserve_core_entry_basis", False) is not keep_basis:
@@ -961,7 +965,7 @@ def validate_profit_open_transition(product: str, anchor: dict[str, Any],
     if signal_day >= v14_policy.PROFIT_OPEN_EFFECTIVE_SIGNAL_DATE and signal.get("v14_profit_pending"):
         fields = ("v14_profit_trigger_day", "v14_profit_execution_day", "v14_profit_old_contract",
                   "v14_profit_old_security_id", "v14_profit_old_qty", "v14_profit_reentry_contract",
-                  "v14_profit_reentry_security_id", "v14_profit_reentry_qty")
+                  "v14_profit_reentry_security_id", "v14_profit_reentry_qty", v14_policy.IM_PROFIT_REENTRY_PARENT)
         new_plan = not anchor.get("v14_profit_pending") or any(
             _jsonable(signal.get(key)) != _jsonable(anchor.get(key)) for key in fields)
         if new_plan and _as_day(signal.get("v14_profit_trigger_day"), "新3倍兑现触发日") != signal_day:
@@ -1163,6 +1167,20 @@ def derive_next_anchors(
                          "verified_core_put_qty", "verified_core_put_qty_normalized")
             if any(not put_execution.same_plan(reference.get(key), anchor.get(key)) for key in held_keys):
                 raise RuntimeError(f"{product} 卖Put待执行计划的旧持仓快照与已核验账本不一致")
+        if v14_policy.retain_ic_core_pending_settlement(product, signal_day, signal):
+            if (any(signal.get(key) != anchor.get(key)
+                    for key in ("v14_core_put_contract", "v14_core_put_security_id", "v14_core_put_qty",
+                                "v14_core_put_entry_premium", "v14_core_put_profit3x_eligible"))
+                    or signal.get("core_put_target_delta") != anchor.get("verified_core_put_delta")):
+                raise RuntimeError("IC结算待证期间必须保留已核验核心Put")
+        if v14_policy.fix12_active(signal_day) and signal.get("v14_profit_pending"):
+            contract, security_id, quantity = v14_policy.profit_core_reference(product, anchor, signal)
+            if (signal.get("v14_profit_old_contract") != contract
+                    or signal.get("v14_profit_old_security_id") != security_id
+                    or not math.isclose(float(signal["v14_profit_old_qty"]), quantity, rel_tol=0., abs_tol=1e-12)):
+                raise RuntimeError(f"{product} 3倍兑现预选旧腿与已核验核心Put不符")
+            if product == "IM" and signal.get(v14_policy.IM_PROFIT_REENTRY_PARENT) != signal["v13_parent_puts_per_full_core"]:
+                raise RuntimeError("IM 3倍兑现预选父档与收盘目标不符")
         validate_ordinary_put_plan(product, anchor, signal, signal_day)
         if signal_day >= strategy.quarter_roll.EFFECTIVE_DATE:
             held = str(anchor["post_core_contract"])
@@ -1379,9 +1397,15 @@ def derive_next_anchors(
                     continue
                 raise RuntimeError(f"{product} v1.4信号缺少持久字段: {key}")
             anchor[key] = deepcopy(signal[key])
-        if signal.get("v14_ordinary_put_plan_status") == "scheduled_t_plus_1_open":
-            if not signal.get("v14_ordinary_put_pending"):
-                raise RuntimeError(f"{product}普通Put预选状态缺少待执行计划")
+        profit_parent = v14_policy.IM_PROFIT_REENTRY_PARENT
+        if profit_parent in signal:
+            anchor[profit_parent] = signal[profit_parent]
+        else:
+            anchor.pop(profit_parent, None)
+        ordinary_scheduled = signal.get("v14_ordinary_put_plan_status") == "scheduled_t_plus_1_open"
+        if ordinary_scheduled and not signal.get("v14_ordinary_put_pending"):
+            raise RuntimeError(f"{product}普通Put预选状态缺少待执行计划")
+        if ordinary_scheduled or (v14_policy.fix12_active(signal_day) and signal.get("v14_profit_pending")):
             # T close freezes intent, not a fill. Keep option holdings at the
             # last confirmed open/close until the next session's open evidence.
             executed_core = deepcopy(anchor) if signal.get("v14_action") == "EXECUTE_CORE_PUT_PROFIT3X_REENTER" else None

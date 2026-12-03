@@ -233,12 +233,18 @@ def profit_plan(product: str, anchor: dict, day: date) -> dict | None:
                      security_id=anchor.get(f"v14_profit_{side}_security_id") if product == "IC" else None,
                      kind="option") for side in ("old", "reentry")]
     required = list({(r["contract"], r["security_id"], r["kind"]): r for r in required}.values())
-    return dict(product=product, signal_day=trigger, execution_day=day,
+    plan = dict(product=product, signal_day=trigger, execution_day=day,
                 old_contract=anchor["v14_profit_old_contract"], old_qty=float(anchor["v14_profit_old_qty"]),
                 new_contract=anchor["v14_profit_reentry_contract"],
                 new_security_id=anchor.get("v14_profit_reentry_security_id") if product == "IC" else None,
                 old_security_id=anchor.get("v14_profit_old_security_id") if product == "IC" else None,
                 new_qty=float(anchor["v14_profit_reentry_qty"]), required_quotes=required)
+    if product == "IM":
+        import ic_im_v1_4_policy as policy
+
+        if policy.IM_PROFIT_REENTRY_PARENT in anchor:
+            plan["parent_puts"] = anchor[policy.IM_PROFIT_REENTRY_PARENT]
+    return plan
 
 
 def project_profit_open(product: str, anchor: dict, event: dict, day: date) -> dict:
@@ -261,13 +267,14 @@ def project_profit_open(product: str, anchor: dict, event: dict, day: date) -> d
                       verified_core_put_qty_normalized=qty, verified_put_qty_normalized=qty+mom,
                       verified_total_put_qty_normalized=qty+mom, verified_parent_puts=int(2*qty),
                       post_core_put_equivalent_units=.5*qty, post_put_equivalent_units=.5*(qty+mom))
-    if product == "IM" and anchor.get("v14_route_state") == "short_put":
+    if product == "IM":
         import ic_im_v1_4_policy as policy
 
         if policy.fix12_active(plan["signal_day"]):
-            if qty > float(anchor["v14_short_put_qty_normalized"]):
+            if anchor.get("v14_route_state") == "short_put" and qty > float(anchor["v14_short_put_qty_normalized"]):
                 raise RuntimeError("3x core Put exceeds the confirmed short-Put position")
-            result["verified_parent_puts"] = anchor["verified_parent_puts"]
+            result["verified_parent_puts"] = plan.get("parent_puts", anchor["verified_parent_puts"])
+            result.pop(policy.IM_PROFIT_REENTRY_PARENT, None)
     result["v14_core_put_entry_premium"] = prices[(plan["new_contract"], plan.get("new_security_id"), "option")]
     result["v14_core_put_profit3x_eligible"] = True
     result["v14_profit_pending"] = False

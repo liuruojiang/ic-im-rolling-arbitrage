@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import math
+from decimal import Decimal
 import re
 import sys
 import threading
@@ -2284,6 +2285,37 @@ def _validate_v13_ohlcv(product: str, frame: pd.DataFrame, clock: datetime) -> p
     return result
 
 
+def _im_volume_status_text(signal: dict[str, Any]) -> str:
+    if signal.get("momentum_volume_placeholder", False):
+        return "盘中成交量不可验证，沿用上一已确认交易日过滤状态"
+    passed = signal.get("momentum_volume_pass", True)
+    if v14_policy.fix12_active(signal.get("momentum_signal_date") or signal.get("market_date")):
+        state = "放行" if passed else "关闭"
+        description = f"D 成交量门禁{state}"
+    else:
+        description = f"{'通过' if passed else '未通过'}0.85门槛"
+    return f"Volume/MA160={signal.get('momentum_volume_ratio', float('nan')):.3f}，{description}"
+
+
+def _im_volume_confirmation_ratios(
+    volume: pd.Series, ratios: pd.Series, window_size: int, cutoff: float,
+) -> pd.Series:
+    """Apply the A-share D rule's decimal comparison at both inclusive cutoffs."""
+    corrected = ratios.copy()
+    for threshold in (cutoff, 1.25):
+        near = np.flatnonzero(np.isclose(ratios, threshold, rtol=0., atol=1e-12))
+        for pos in near:
+            window = volume.iloc[pos - window_size + 1:pos + 1]
+            numerator = Decimal(str(window.iloc[-1])) * window_size
+            boundary = sum(Decimal(str(value)) for value in window) * Decimal(str(threshold))
+            ratio = ratios.iloc[pos]
+            if numerator == boundary:
+                corrected.iloc[pos] = threshold
+            elif ratio == threshold or (ratio > threshold) != (numerator > boundary):
+                corrected.iloc[pos] = math.nextafter(threshold, math.inf if numerator > boundary else -math.inf)
+    return corrected
+
+
 def _im_volume_confirmation(ratios: pd.Series, placeholders: pd.Series,
                             threshold: float) -> pd.Series:
     """Warm D on real historical observations; an intraday placeholder adds no day."""
@@ -2401,6 +2433,7 @@ def v13_momentum_schedule(
         volume_ratio = (
             volume / volume.rolling(int(rule["volume_ma"])).mean()
         ).rename("volume_ratio")
+        observed_volume_ratio = volume_ratio.copy()
         if "realtime_volume_placeholder" in aligned.columns:
             volume_placeholder = aligned["realtime_volume_placeholder"].eq(True)
             volume_ratio.loc[volume_placeholder] = volume_ratio.shift(1).loc[volume_placeholder]
@@ -2416,7 +2449,11 @@ def v13_momentum_schedule(
             ).loc[volume_placeholder]
         from_fix12 = close.index >= pd.Timestamp(v14_policy.FIX12_EFFECTIVE_SIGNAL_DATE)
         if from_fix12.any():
-            confirmed = _im_volume_confirmation(volume_ratio, volume_placeholder, float(rule["volume_ratio_threshold"]))
+            threshold = float(rule["volume_ratio_threshold"])
+            d_ratio = _im_volume_confirmation_ratios(volume, observed_volume_ratio, int(rule["volume_ma"]), threshold)
+            confirmed = _im_volume_confirmation(d_ratio, volume_placeholder, threshold)
+            d_display_ratio = d_ratio.where(~volume_placeholder, d_ratio.shift(1))
+            volume_ratio = volume_ratio.where(~from_fix12, d_display_ratio)
             volume_pass = volume_pass.where(~from_fix12, confirmed)
         target = base_target.where(volume_pass, 0.0)
         score_hot_signal = (
@@ -7269,8 +7306,7 @@ def _v14_schedule_ordinary_put(product: str, signal: dict[str, Any], anchor: dic
                     core_driver=str(signal["core_put_driver"]),
                     momentum_driver=str(signal["momentum_put_driver"]))
     else:
-        plan["parent_puts"] = (int(2 * profit_core[2]) if profit_core is not None
-                               else int(signal["v13_parent_puts_per_full_core"]))
+        plan["parent_puts"] = v14_policy.im_ordinary_plan_parent(anchor, signal, profit_core)
     if cap_before_monthly:
         plan["seller_cap_before_monthly"] = True
     if product == "IM" and v14_policy.preserve_im_cap_basis(anchor, signal, legs["core"]):
@@ -7409,10 +7445,9 @@ def _apply_v14_live_policy(
         projected = v14_policy.apply_policy(
             product, signal, anchor, candidate=candidate, roll_candidate=roll_candidate
         )
-        # A new seller route has priority over a new 3x trigger. Only resolve
-        # a 3x candidate when the pure policy actually waits for that input;
-        # completed or committed lifecycle actions never repeat preselection.
-        if projected.get("v14_action_reason") == "profit3x_t_close_preselection_unavailable":
+        # Preselect the independently triggered core leg, including during a seller roll.
+        if (projected.get("v14_action_reason") == "profit3x_t_close_preselection_unavailable"
+                or projected.get("v14_profit_reentry_status") == "t_close_preselection_required"):
             _v14_prepare_profit_open_plan(product, signal, anchor, mo_quotes)
             projected = v14_policy.apply_policy(
                 product, signal, anchor, candidate=candidate, roll_candidate=roll_candidate
@@ -9544,12 +9579,7 @@ class ICIMMainlinesBot:
                             "成交量与高分清仓过滤均关闭。\n"
                         )
                     if product == "IM":
-                        volume_text = (
-                            "盘中成交量不可验证，沿用上一已确认交易日过滤状态"
-                            if live.get("momentum_volume_placeholder", False)
-                            else f"Volume/MA160={live.get('momentum_volume_ratio', float('nan')):.3f}，"
-                            f"{'通过' if live.get('momentum_volume_pass', True) else '未通过'}0.85门槛"
-                        )
+                        volume_text = _im_volume_status_text(live)
                         product_msg.write(
                             f"- IM 1.3过滤：**{volume_text}**；"
                             f"前一信号日Score>=150清仓：**{'触发' if live.get('momentum_score_hot', False) else '未触发'}**。"
