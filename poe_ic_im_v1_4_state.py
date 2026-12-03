@@ -1167,6 +1167,16 @@ def derive_next_anchors(
                          "verified_core_put_qty", "verified_core_put_qty_normalized")
             if any(not put_execution.same_plan(reference.get(key), anchor.get(key)) for key in held_keys):
                 raise RuntimeError(f"{product} 卖Put待执行计划的旧持仓快照与已核验账本不一致")
+        if v14_policy.fix12_active(signal_day) and any(
+            event["kind"] == "profit3x" and event["status"] == "confirmed_open_research_price"
+            for event in signal.get("v14_opening_events", [])
+        ):
+            core_target = signal["put_target_core_qty" if product == "IC" else "core_put_target_qty_normalized"]
+            if float(core_target) > 0. and (
+                signal.get("v14_core_put_entry_premium") != anchor.get("v14_core_put_entry_premium")
+                or signal.get("v14_core_put_profit3x_eligible") is not anchor.get("v14_core_put_profit3x_eligible")
+            ):
+                raise RuntimeError(f"{product} 核心Put成本与已核验3倍开盘证据不符")
         if v14_policy.retain_ic_core_pending_settlement(product, signal_day, signal):
             if (any(signal.get(key) != anchor.get(key)
                     for key in ("v14_core_put_contract", "v14_core_put_security_id", "v14_core_put_qty",
@@ -1181,6 +1191,19 @@ def derive_next_anchors(
                 raise RuntimeError(f"{product} 3倍兑现预选旧腿与已核验核心Put不符")
             if product == "IM" and signal.get(v14_policy.IM_PROFIT_REENTRY_PARENT) != signal["v13_parent_puts_per_full_core"]:
                 raise RuntimeError("IM 3倍兑现预选父档与收盘目标不符")
+            selected_qty = _option_number(signal.get("v14_profit_plan_qty"), f"{product} 收盘预选新腿数量")
+            if product == "IM" and signal["v14_route_state"] == "short_put":
+                selected_qty = min(selected_qty, float(signal["v14_short_put_qty_normalized"]))
+            if (signal["v14_profit_reentry_contract"] != signal.get("v14_profit_plan_contract")
+                    or signal.get("v14_profit_reentry_security_id") != signal.get("v14_profit_plan_security_id")
+                    or not math.isclose(float(signal["v14_profit_reentry_qty"]), selected_qty, rel_tol=0., abs_tol=1e-12)):
+                raise RuntimeError(f"{product} 3倍兑现锁定新腿与收盘预选不符")
+            entry = _option_number(anchor.get("v14_core_put_entry_premium"), f"{product} 已核验核心Put成本")
+            mark = _option_number(signal.get("v14_core_put_mark"), f"{product} 已持核心Put收盘价")
+            if not anchor.get("v14_core_put_profit3x_eligible") or entry <= 0 or mark < v14_policy.PROFIT_MULTIPLE * entry:
+                raise RuntimeError(f"{product} 已持核心Put未达到3倍兑现条件")
+            if expected_next_day == strategy._third_friday(expected_next_day.year, expected_next_day.month):
+                raise RuntimeError(f"{product} 3倍兑现预选与次日月度收盘维护冲突")
         validate_ordinary_put_plan(product, anchor, signal, signal_day)
         if signal_day >= strategy.quarter_roll.EFFECTIVE_DATE:
             held = str(anchor["post_core_contract"])

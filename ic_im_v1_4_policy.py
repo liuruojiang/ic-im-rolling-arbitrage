@@ -85,6 +85,14 @@ def fix12_active(value: date | str | None) -> bool:
     return value is not None and put_execution.as_day(value) >= FIX12_EFFECTIVE_SIGNAL_DATE
 
 
+def confirmed_model_settlement_outcome(signal: dict[str, Any]) -> str | None:
+    outcome = signal.get("v14_model_settlement_outcome", signal.get("v14_settlement_outcome"))
+    confirmed = signal.get("v14_model_settlement_confirmed", signal.get("v14_settlement_confirmed"))
+    if confirmed and outcome in ("expired_worthless", "assigned"):
+        return outcome
+    return None
+
+
 def retain_ic_core_pending_settlement(product: str, day: date | str, state: dict[str, Any]) -> bool:
     return (product == "IC" and fix12_active(day)
             and state.get("v14_route_state") == "short_put"
@@ -659,14 +667,11 @@ def apply_policy(
         # This ledger is a research-model ledger, not a broker/account ledger.
         # Prefer explicit model-reference fields; retain the fix1 names only as
         # backward-compatible inputs for an already prepared signal artifact.
-        outcome = signal.get("v14_model_settlement_outcome", signal.get("v14_settlement_outcome"))
-        confirmed = bool(
-            signal.get("v14_model_settlement_confirmed", signal.get("v14_settlement_confirmed"))
-        )
-        if confirmed and outcome == "expired_worthless":
+        outcome = confirmed_model_settlement_outcome(signal)
+        if outcome == "expired_worthless":
             action, reason = "SHORT_PUT_EXPIRE_WORTHLESS", "settlement_confirmed"
             target.update(default_extension(product))
-        elif confirmed and outcome == "assigned":
+        elif outcome == "assigned":
             action, reason = "SHORT_PUT_ASSIGNED", "settlement_confirmed"
             cycle_id = state.get("v14_cycle_id")
             recovery_pnl = signal.get("v14_recovery_net_pnl_mark")
@@ -803,10 +808,12 @@ def apply_policy(
             target["v14_profit_old_qty"] = target["v14_profit_reentry_qty"] = 0.0
     mark = signal.get("v14_core_put_mark")
     entry = target.get("v14_core_put_entry_premium")
+    ordinary_core_target = out.get("put_target_core_qty" if product == "IC" else "core_put_target_qty_normalized")
     profit_hit = (
         core_protection_allowed(product, day, state)
         and protection_target_allowed
         and not pending_ic_settlement
+        and (not fix12_active(day) or (ordinary_core_target is not None and float(ordinary_core_target) > 0))
         and close_confirmed
         and bool(target.get("v14_core_put_profit3x_eligible"))
         and entry is not None and mark is not None
@@ -847,7 +854,8 @@ def apply_policy(
             target["v14_profit_old_qty"] = target["v14_profit_reentry_qty"] = 0.0
         elif not concurrent_roll:
             action, reason = "WAIT_CORE_PUT_PROFIT3X_REENTER", "reentry_not_confirmed"
-    elif profit_action_allowed and profit_hit and not monthly_priority:
+    elif (profit_action_allowed and profit_hit and not monthly_priority
+          and not (fix12_active(day) and signal.get("option_monthly_reset_preview"))):
         opening_rule = day >= PROFIT_OPEN_EFFECTIVE_SIGNAL_DATE
         selected = signal.get("v14_profit_plan_contract")
         selected_qty = signal.get("v14_profit_plan_qty")
@@ -884,13 +892,16 @@ def apply_policy(
                     target[IM_PROFIT_REENTRY_PARENT] = out["v13_parent_puts_per_full_core"]
                 out["v14_profit_reentry_status"] = "scheduled_t_plus_1_open"
         elif concurrent_roll:
-            out["v14_profit_reentry_status"] = "t_close_preselection_required"
+            out.setdefault("v14_profit_reentry_status", "t_close_preselection_required")
         else:
             reason = "profit3x_t_close_preselection_unavailable"
+    monthly_core_exit = (fix12_active(day) and product == "IM" and ordinary_core_target == 0)
     if (close_confirmed and monthly_priority and protection_target_allowed and not pending_ic_settlement
-            and signal.get("v14_core_put_target_entry_premium")):
-        target["v14_core_put_entry_premium"] = float(signal["v14_core_put_target_entry_premium"])
-        target["v14_core_put_profit3x_eligible"] = True
+            and (monthly_core_exit or signal.get("v14_core_put_target_entry_premium"))):
+        target["v14_core_put_entry_premium"] = (
+            None if monthly_core_exit else float(signal["v14_core_put_target_entry_premium"])
+        )
+        target["v14_core_put_profit3x_eligible"] = not monthly_core_exit
         target["v14_profit_pending"] = False
         target["v14_profit_trigger_day"] = None
         target["v14_profit_execution_day"] = None

@@ -2286,14 +2286,14 @@ def _validate_v13_ohlcv(product: str, frame: pd.DataFrame, clock: datetime) -> p
 
 
 def _im_volume_status_text(signal: dict[str, Any]) -> str:
-    if signal.get("momentum_volume_placeholder", False):
-        return "盘中成交量不可验证，沿用上一已确认交易日过滤状态"
     passed = signal.get("momentum_volume_pass", True)
-    if v14_policy.fix12_active(signal.get("momentum_signal_date") or signal.get("market_date")):
-        state = "放行" if passed else "关闭"
-        description = f"D 成交量门禁{state}"
-    else:
-        description = f"{'通过' if passed else '未通过'}0.85门槛"
+    use_d = v14_policy.fix12_active(signal.get("momentum_signal_date") or signal.get("market_date"))
+    description = (f"D 成交量门禁{'放行' if passed else '关闭'}" if use_d
+                   else f"{'通过' if passed else '未通过'}0.85门槛")
+    if signal.get("momentum_volume_placeholder", False):
+        if use_d:
+            return f"盘中成交量待确认，未计入 D 确认天数，{description}"
+        return "盘中成交量不可验证，沿用上一已确认交易日过滤状态"
     return f"Volume/MA160={signal.get('momentum_volume_ratio', float('nan')):.3f}，{description}"
 
 
@@ -2433,10 +2433,10 @@ def v13_momentum_schedule(
         volume_ratio = (
             volume / volume.rolling(int(rule["volume_ma"])).mean()
         ).rename("volume_ratio")
-        observed_volume_ratio = volume_ratio.copy()
+        observed_volume_ratio = volume_ratio
         if "realtime_volume_placeholder" in aligned.columns:
             volume_placeholder = aligned["realtime_volume_placeholder"].eq(True)
-            volume_ratio.loc[volume_placeholder] = volume_ratio.shift(1).loc[volume_placeholder]
+            volume_ratio = volume_ratio.where(~volume_placeholder, volume_ratio.shift(1))
         volume_pass = (
             (volume_ratio >= float(rule["volume_ratio_threshold"]))
             .where(volume_ratio.notna(), bool(rule["volume_warmup_passes"]))
@@ -6932,10 +6932,14 @@ def _v14_prepare_lifecycle_evidence(product: str, signal: dict[str, Any], anchor
         day = signal.get("market_date")
         day = day if isinstance(day, date) else date.fromisoformat(str(day)[:10])
         if expiry_day is not None and day >= expiry_day:
-            signal["v14_lifecycle_evidence_status"] = "waiting_model_settlement_reference"
-            signal["v14_lifecycle_evidence_note"] = (
-                "发布到期条件分支；研究账本只等待模型结算依据，不等待账户成交、行权或交割回执。"
-            )
+            if v14_policy.fix12_active(day) and v14_policy.confirmed_model_settlement_outcome(signal):
+                signal["v14_lifecycle_evidence_status"] = "model_settlement_reference_confirmed"
+                signal["v14_lifecycle_evidence_note"] = "已取得模型结算依据，更新原已核验卖Put的研究路径。"
+            else:
+                signal["v14_lifecycle_evidence_status"] = "waiting_model_settlement_reference"
+                signal["v14_lifecycle_evidence_note"] = (
+                    "发布到期条件分支；研究账本只等待模型结算依据，不等待账户成交、行权或交割回执。"
+                )
         else:
             signal["v14_lifecycle_evidence_status"] = "model_short_put_active"
             signal["v14_lifecycle_evidence_note"] = "策略参考持仓；实际交易和账户状态不在信号系统范围内。"
@@ -7370,8 +7374,12 @@ def _apply_v14_live_policy(
 ) -> dict[str, Any]:
     anchor = LIVE_CONTINUATION_ANCHOR[product]
     put_execution.require_supported_ic_contracts(product, anchor)
+    day = signal["market_date"]
+    seller_expiry = anchor.get("v14_short_put_expiry")
+    seller_past_expiry = (v14_policy.fix12_active(day) and seller_expiry is not None
+                          and day > put_execution.as_day(seller_expiry))
     short_identity_required = (product == "IC" and bool(anchor.get("v14_short_put_contract"))
-                               and signal["market_date"] >= sse_identity.EFFECTIVE_SIGNAL_DATE)
+                               and day >= sse_identity.EFFECTIVE_SIGNAL_DATE and not seller_past_expiry)
     short_identity_verified = not short_identity_required
     short_mark_required = v14_policy.short_put_mark_required(product, signal, anchor)
     short_mark_verified = not short_mark_required
@@ -7382,6 +7390,18 @@ def _apply_v14_live_policy(
         signal["iv_monitor_evidence"] = dict(
             contract=anchor.get("v14_core_put_contract"),
             security_id=anchor.get("v14_core_put_security_id"), sleeve="core")
+    if (product == "IC" and v14_policy.fix12_active(day)
+            and anchor.get("v14_route_state") == "short_put"
+            and seller_expiry is not None and day >= put_execution.as_day(seller_expiry)):
+        core = re.fullmatch(r"510500P([0-9]{2})([0-9]{2})M[0-9]{5}",
+                            str(anchor.get("v14_core_put_contract") or ""))
+        if (not v14_policy.confirmed_model_settlement_outcome(signal) and core is not None
+                and _fourth_wednesday(2000 + int(core[1]), int(core[2])) < signal["next_trade_date"]):
+            return {
+                **signal, **{key: value for key, value in anchor.items() if key.startswith("v14_")},
+                "v14_action": "HOLD_FAIL_CLOSED",
+                "v14_action_reason": "IC卖Put结算待证，已持保护Put到期，下一交易日保护目标不可确认",
+            }
     try:
         if short_identity_required:
             _v14_require_held_ic_short_identity(signal, anchor)
@@ -7401,6 +7421,9 @@ def _apply_v14_live_policy(
             # Prepared or reused signal fields are not evidence for this leg.
             for field in ("v14_short_put_mark", "v14_short_put_mark_day", "v14_short_put_mark_contract"):
                 signal.pop(field, None)
+        # Once the seller has expired, consume verified model settlement for
+        # its persisted identity. There is no current session mark to fetch.
+        if current_short and not seller_past_expiry:
             if product == "IC":
                 security_id = anchor.get("v14_short_put_security_id")
                 if security_id:

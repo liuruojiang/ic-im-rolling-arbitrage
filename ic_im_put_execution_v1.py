@@ -251,6 +251,13 @@ def project_profit_open(product: str, anchor: dict, event: dict, day: date) -> d
     plan = profit_plan(product, anchor, day)
     if plan is None or not same_plan(plan, event.get("plan")) or event.get("status") != "confirmed_open_research_price":
         raise RuntimeError("3x opening event is not the prior close's committed plan")
+    import ic_im_v1_4_policy as policy
+
+    if policy.fix12_active(plan["signal_day"]):
+        held_contract, held_security, held_qty = policy.profit_core_reference(product, anchor, anchor)
+        if (held_contract != plan["old_contract"] or held_security != plan["old_security_id"]
+                or not math.isclose(held_qty, plan["old_qty"], rel_tol=0., abs_tol=1e-12)):
+            raise RuntimeError("3x opening plan does not match the verified held core Put")
     prices = checked_prices(plan, event["prices"], day)
     result = deepcopy(anchor)
     qty = plan["new_qty"]
@@ -267,14 +274,11 @@ def project_profit_open(product: str, anchor: dict, event: dict, day: date) -> d
                       verified_core_put_qty_normalized=qty, verified_put_qty_normalized=qty+mom,
                       verified_total_put_qty_normalized=qty+mom, verified_parent_puts=int(2*qty),
                       post_core_put_equivalent_units=.5*qty, post_put_equivalent_units=.5*(qty+mom))
-    if product == "IM":
-        import ic_im_v1_4_policy as policy
-
-        if policy.fix12_active(plan["signal_day"]):
-            if anchor.get("v14_route_state") == "short_put" and qty > float(anchor["v14_short_put_qty_normalized"]):
-                raise RuntimeError("3x core Put exceeds the confirmed short-Put position")
-            result["verified_parent_puts"] = plan.get("parent_puts", anchor["verified_parent_puts"])
-            result.pop(policy.IM_PROFIT_REENTRY_PARENT, None)
+    if product == "IM" and policy.fix12_active(plan["signal_day"]):
+        if anchor.get("v14_route_state") == "short_put" and qty > float(anchor["v14_short_put_qty_normalized"]):
+            raise RuntimeError("3x core Put exceeds the confirmed short-Put position")
+        result["verified_parent_puts"] = plan.get("parent_puts", anchor["verified_parent_puts"])
+        result.pop(policy.IM_PROFIT_REENTRY_PARENT, None)
     result["v14_core_put_entry_premium"] = prices[(plan["new_contract"], plan.get("new_security_id"), "option")]
     result["v14_core_put_profit3x_eligible"] = True
     result["v14_profit_pending"] = False

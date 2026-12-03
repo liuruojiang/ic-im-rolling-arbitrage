@@ -419,7 +419,14 @@ def test_seller_and_profit_roll_lock_separate_plans_and_require_both_prices(monk
         v14_profit_plan_qty=2., v14_profit_plan_contract="MO2612-P-7000",
         v13_parent_puts_per_full_core=4, core_put_target_qty_normalized=2.,
     ))
-    held = state.derive_next_anchors(record, paired_signals(record, "IM", full))["IM"]
+    pair = paired_signals(record, "IM", full)
+    for fields in ({"v14_profit_reentry_contract": "MO2612-P-6800"},
+                   {"v14_core_put_mark": 1199.}, {"v14_core_put_mark": None}):
+        modified = deepcopy(pair)
+        modified["IM"].update(fields)
+        with pytest.raises(RuntimeError, match="收盘预选|收盘价|未达到3倍"):
+            state.derive_next_anchors(record, modified)
+    held = state.derive_next_anchors(record, pair)["IM"]
     assert held["post_core_put_contract"] == "MO2612-P-7200"
     assert held["v14_profit_pending"] and held["v14_short_put_open_pending"]
     monkeypatch.setitem(bot.LIVE_CONTINUATION_ANCHOR, "IM", held)
@@ -437,6 +444,22 @@ def test_seller_and_profit_roll_lock_separate_plans_and_require_both_prices(monk
     assert opened["verified_parent_puts"] == 4
     assert not opened["v14_profit_pending"]
 
+    pending = deepcopy(record)
+    pending["verified_day"] = day.isoformat()
+    pending["products"] = state._jsonable(state.derive_next_anchors(record, pair))
+    pending["digest"] = state._digest(pending)
+    end = old_fixture._signal("IM", opened, execution_day, extra=dict(
+        momentum_120=.1, valuation_puts_per_full_core=1, v13_parent_puts_per_full_core=4,
+        core_put_target_qty_normalized=2., v14_opening_events=events,
+    ))
+    pair = paired_signals(pending, "IM", end)
+    assert state.derive_next_anchors(pending, pair)["IM"]["v14_core_put_entry_premium"] == 90.
+    for fields in ({"v14_core_put_entry_premium": 999.}, {"v14_core_put_profit3x_eligible": False}):
+        modified = deepcopy(pair)
+        modified["IM"].update(fields)
+        with pytest.raises(RuntimeError, match="核心Put成本"):
+            state.derive_next_anchors(pending, modified)
+
 
 def test_d_decimal_boundary_and_display_match_confirmed_state():
     volumes = pd.Series([10_800_000.21] + [8_000_000.16] * 155 + [6_400_000.13] * 3 + [10_000_000.2])
@@ -453,4 +476,78 @@ def test_d_decimal_boundary_and_display_match_confirmed_state():
     high_closed = bot._im_volume_status_text(dict(market_date=DAY, momentum_volume_ratio=.90, momentum_volume_pass=False))
     assert "0.840，D 成交量门禁放行" in low_active
     assert "0.900，D 成交量门禁关闭" in high_closed
+    intraday = bot._im_volume_status_text(dict(market_date=DAY, momentum_volume_placeholder=True,
+                                               momentum_volume_pass=False))
+    assert "未计入 D 确认天数" in intraday and "D 成交量门禁关闭" in intraday
+
+
+
+
+@pytest.mark.parametrize("coexpiry,confirmed", [(False, False), (False, True), (True, False)])
+def test_ic_late_settlement_uses_expired_seller_ledger_identity(monkeypatch, coexpiry, confirmed):
+    day = date(2026, 12, 24)
+    expiry = date(2026, 12, 23)
+    anchor = state._decode_anchor(old_fixture._record()["products"]["IC"])
+    anchor.update(v14_route_state="short_put", v14_cycle_id="short", v14_last_event_id="expiry-pending",
+                  v14_settlement_pending=True, v14_settlement_trigger_day=expiry,
+                  v14_short_put_contract="510500P2612M06500", v14_short_put_security_id="10011800",
+                  v14_short_put_expiry=expiry, v14_short_put_qty_normalized=8.,
+                  v14_short_put_entry_premium=.4, v14_short_put_entry_price_day=DAY,
+                  v14_short_put_cost_basis="confirmed_dated_open",
+                  v14_core_put_contract="510500P2612M07500" if coexpiry else "510500P2702M07500")
+    monkeypatch.setitem(bot.LIVE_CONTINUATION_ANCHOR, "IC", anchor)
+
+    def unexpected(*args):
+        pytest.fail(f"Expired seller must not be requested from today's quotes: {args}")
+
+    monkeypatch.setattr(bot, "_v14_require_held_ic_short_identity", unexpected)
+    monkeypatch.setattr(bot, "fetch_option_closes", unexpected)
+    monkeypatch.setattr(bot, "_v14_ic_core_overlay", lambda *args: None)
+    monkeypatch.setattr(bot, "_v14_option_mark", lambda *args: (.6, None))
+    signal = dict(product="IC", market_date=day, next_trade_date=date(2026, 12, 25), close_confirmed=True,
+                  put_target_core_qty=14, put_target_momentum_qty=0, core_put_target_delta=.25,
+                  momentum_put_target_delta=0., v14_core_put_contract=anchor["v14_core_put_contract"],
+                  v14_core_put_security_id=anchor["v14_core_put_security_id"])
+    if confirmed:
+        signal.update(v14_model_settlement_confirmed=True, v14_model_settlement_outcome="assigned",
+                      v14_recovery_net_pnl_mark=-.1)
+    result = bot._apply_v14_live_policy("IC", signal)
+    if coexpiry:
+        assert result["v14_action"] == "HOLD_FAIL_CLOSED"
+        assert "已持保护Put到期" in result["v14_action_reason"]
+    elif confirmed:
+        assert result["v14_action"] == "SHORT_PUT_ASSIGNED"
+        assert result["v14_route_state"] == "assigned_etf"
+        assert result["put_target_core_qty"] == 14
+        assert result["v14_lifecycle_evidence_status"] == "model_settlement_reference_confirmed"
+    else:
+        assert result["v14_action"] == "PUBLISH_SHORT_PUT_EXPIRY_BRANCHES"
+        assert result["put_target_core_qty"] == 14
+
+
+def test_ic_monthly_preview_defers_core_three_x_to_monthly_close():
+    day = date(2026, 12, 17)
+    anchor = state._decode_anchor(old_fixture._record()["products"]["IC"])
+    signal = dict(product="IC", market_date=day, next_trade_date=date(2026, 12, 18), close_confirmed=True,
+                  option_monthly_reset_due=False, option_monthly_reset_preview=True,
+                  put_target_core_qty=14, v14_core_put_qty=14, v14_core_put_mark=1.3,
+                  v14_core_put_contract=anchor["v14_core_put_contract"],
+                  v14_core_put_security_id=anchor["v14_core_put_security_id"],
+                  v14_profit_plan_contract="510500P2702M07000",
+                  v14_profit_plan_security_id="10012100", v14_profit_plan_qty=8)
+    result = policy.apply_policy("IC", signal, anchor, candidate=None)
+    assert result["v14_profit_pending"] is False
+
+
+def test_im_zero_monthly_target_clears_previous_core_cost_basis():
+    day = date(2026, 12, 18)
+    anchor = confirmed_im_seller_anchor()
+    anchor.update(v14_core_put_profit3x_eligible=True, v14_core_put_entry_premium=400.)
+    close = policy.apply_policy("IM", im_close(anchor, day, option_monthly_reset_due=True,
+        core_put_target_qty_normalized=0., v13_parent_puts_per_full_core=0, v14_short_put_mark=70.,
+        v14_short_put_mark_day=day, v14_short_put_mark_contract=anchor["v14_short_put_contract"]),
+        anchor, candidate=None)
+    assert close["core_put_target_qty_normalized"] == 0.
+    assert close["v14_core_put_entry_premium"] is None
+    assert close["v14_core_put_profit3x_eligible"] is False
 
