@@ -483,8 +483,11 @@ def test_d_decimal_boundary_and_display_match_confirmed_state():
 
 
 
-@pytest.mark.parametrize("coexpiry,confirmed", [(False, False), (False, True), (True, False)])
-def test_ic_late_settlement_uses_expired_seller_ledger_identity(monkeypatch, coexpiry, confirmed):
+@pytest.mark.parametrize("coexpiry,confirmed,quote_conflict", [
+    (False, False, False), (False, True, False), (True, False, False),
+    (True, True, False), (False, True, True),
+])
+def test_ic_late_settlement_uses_expired_seller_ledger_identity(monkeypatch, coexpiry, confirmed, quote_conflict):
     day = date(2026, 12, 24)
     expiry = date(2026, 12, 23)
     anchor = state._decode_anchor(old_fixture._record()["products"]["IC"])
@@ -502,7 +505,11 @@ def test_ic_late_settlement_uses_expired_seller_ledger_identity(monkeypatch, coe
 
     monkeypatch.setattr(bot, "_v14_require_held_ic_short_identity", unexpected)
     monkeypatch.setattr(bot, "fetch_option_closes", unexpected)
-    monkeypatch.setattr(bot, "_v14_ic_core_overlay", lambda *args: None)
+    def core_overlay(*args):
+        if quote_conflict:
+            raise RuntimeError("独立长腿证券ID冲突")
+
+    monkeypatch.setattr(bot, "_v14_ic_core_overlay", core_overlay)
     monkeypatch.setattr(bot, "_v14_option_mark", lambda *args: (.6, None))
     signal = dict(product="IC", market_date=day, next_trade_date=date(2026, 12, 25), close_confirmed=True,
                   put_target_core_qty=14, put_target_momentum_qty=0, core_put_target_delta=.25,
@@ -515,6 +522,10 @@ def test_ic_late_settlement_uses_expired_seller_ledger_identity(monkeypatch, coe
     if coexpiry:
         assert result["v14_action"] == "HOLD_FAIL_CLOSED"
         assert "已持保护Put到期" in result["v14_action_reason"]
+    elif quote_conflict:
+        assert result["v14_action"] == "HOLD_FAIL_CLOSED"
+        assert result["v14_held_put_identity_status"] == "unverified"
+        assert result["v14_settlement_pending"] is True
     elif confirmed:
         assert result["v14_action"] == "SHORT_PUT_ASSIGNED"
         assert result["v14_route_state"] == "assigned_etf"
@@ -550,4 +561,21 @@ def test_im_zero_monthly_target_clears_previous_core_cost_basis():
     assert close["core_put_target_qty_normalized"] == 0.
     assert close["v14_core_put_entry_premium"] is None
     assert close["v14_core_put_profit3x_eligible"] is False
+
+
+
+def test_im_monthly_preview_allows_short_roll_without_locking_three_x():
+    day = date(2026, 12, 17)
+    anchor = confirmed_im_seller_anchor()
+    anchor.update(post_core_put_contract="MO2703-P-7200", verified_core_put_qty_normalized=1.5,
+                  v14_core_put_profit3x_eligible=True, v14_core_put_entry_premium=400.)
+    replacement = {**seller(), "contract": "MO2702-P-6500", "expiry": date(2027, 2, 19)}
+    result = policy.apply_policy("IM", im_close(anchor, day, option_monthly_reset_preview=False,
+        put_monthly_reset_preview=True, v14_short_put_mark=20., v14_short_put_mark_day=day,
+        v14_short_put_mark_contract=anchor["v14_short_put_contract"], v14_core_put_mark=1200.,
+        v14_profit_plan_contract="MO2703-P-7000", v14_profit_plan_qty=2.),
+        anchor, candidate=None, roll_candidate=replacement)
+    assert result["v14_action"] == "ROLL_SHORT_PUT"
+    assert result["v14_short_put_open_pending"]["execution_day"] == date(2026, 12, 18)
+    assert result["v14_profit_pending"] is False
 

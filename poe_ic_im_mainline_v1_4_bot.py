@@ -7383,7 +7383,9 @@ def _apply_v14_live_policy(
     short_identity_verified = not short_identity_required
     short_mark_required = v14_policy.short_put_mark_required(product, signal, anchor)
     short_mark_verified = not short_mark_required
-    if product == "IC" and float(anchor.get("v14_core_put_qty", 0)) > 0:
+    held_ic_core = product == "IC" and float(anchor.get("v14_core_put_qty", 0)) > 0
+    core_evidence_verified = not (held_ic_core and v14_policy.fix12_active(day))
+    if held_ic_core:
         # Bind the requested monitor before quote collection: a failed core
         # overlay cannot silently become the independent momentum Put's IV.
         signal["v14_core_put_current_contract"] = anchor.get("v14_core_put_contract")
@@ -7395,12 +7397,13 @@ def _apply_v14_live_policy(
             and seller_expiry is not None and day >= put_execution.as_day(seller_expiry)):
         core = re.fullmatch(r"510500P([0-9]{2})([0-9]{2})M[0-9]{5}",
                             str(anchor.get("v14_core_put_contract") or ""))
-        if (not v14_policy.confirmed_model_settlement_outcome(signal) and core is not None
-                and _fourth_wednesday(2000 + int(core[1]), int(core[2])) < signal["next_trade_date"]):
+        if core is not None and _fourth_wednesday(2000 + int(core[1]), int(core[2])) < signal["next_trade_date"]:
+            settlement = ("卖Put模型结算依据已确认" if v14_policy.confirmed_model_settlement_outcome(signal)
+                          else "卖Put结算待证")
             return {
                 **signal, **{key: value for key, value in anchor.items() if key.startswith("v14_")},
                 "v14_action": "HOLD_FAIL_CLOSED",
-                "v14_action_reason": "IC卖Put结算待证，已持保护Put到期，下一交易日保护目标不可确认",
+                "v14_action_reason": f"IC{settlement}，已持保护Put到期，下一交易日保护目标不可确认",
             }
     try:
         if short_identity_required:
@@ -7408,7 +7411,8 @@ def _apply_v14_live_policy(
             short_identity_verified = True
         if product == "IC":
             _v14_ic_core_overlay(signal, anchor)
-            if v14_policy.fix12_active(signal["market_date"]):
+            core_evidence_verified = True
+            if v14_policy.fix12_active(day):
                 contract, security, qty = _v14_ic_ordinary_core_target(signal)
                 signal.update(v14_core_put_contract=contract, v14_core_put_security_id=security,
                               v14_core_put_qty=int(qty))
@@ -7488,15 +7492,15 @@ def _apply_v14_live_policy(
         # A failed source must not become a policy decision or a new state.
         raise
     except Exception as exc:
-        if not short_identity_verified or not short_mark_verified:
-            # No policy projection, even for expiry, may consume an unproved
-            # held identity or a mark left in a prepared signal.
+        if not (short_identity_verified and short_mark_verified and core_evidence_verified):
+            # Settlement does not certify the independently held long leg.
+            # Do not adopt prepared holdings or marks after a required check fails.
             fallback = {k: v for k, v in signal.items() if not k.startswith("v14_")}
             fallback.update(v14_policy.default_extension(product))
             fallback.update({k: v for k, v in anchor.items() if k.startswith("v14_")})
             fallback.update(v14_action="HOLD_FAIL_CLOSED", v14_action_reason=str(exc),
                             v14_candidate_data_status=f"unavailable: {type(exc).__name__}: {exc}")
-            if not short_identity_verified:
+            if not short_identity_verified or not core_evidence_verified:
                 fallback["v14_held_put_identity_status"] = "unverified"
             if not short_mark_verified:
                 fallback["v14_short_put_mark_status"] = "unverified"

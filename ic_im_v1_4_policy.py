@@ -795,6 +795,7 @@ def apply_policy(
             target["v14_profit_old_qty"] = target["v14_profit_reentry_qty"] = 0.0
 
     monthly_priority = bool(signal.get("option_monthly_reset_due"))
+    monthly_preview = bool(signal.get("option_monthly_reset_preview") or signal.get("put_monthly_reset_preview"))
     if (day >= PROFIT_OPEN_EFFECTIVE_SIGNAL_DATE and bool(target.get("v14_profit_pending"))
             and not (execution_fixed and pending_open_due)):
         core_target = (signal.get("put_target_core_qty") if product == "IC"
@@ -855,7 +856,7 @@ def apply_policy(
         elif not concurrent_roll:
             action, reason = "WAIT_CORE_PUT_PROFIT3X_REENTER", "reentry_not_confirmed"
     elif (profit_action_allowed and profit_hit and not monthly_priority
-          and not (fix12_active(day) and signal.get("option_monthly_reset_preview"))):
+          and not (fix12_active(day) and monthly_preview)):
         opening_rule = day >= PROFIT_OPEN_EFFECTIVE_SIGNAL_DATE
         selected = signal.get("v14_profit_plan_contract")
         selected_qty = signal.get("v14_profit_plan_qty")
