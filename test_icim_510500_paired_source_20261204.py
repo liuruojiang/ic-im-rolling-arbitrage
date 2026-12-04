@@ -89,7 +89,7 @@ def test_chain_rejects_missing_or_extra_security_even_when_page_claims_complete(
         exemplar[0], exemplar[4], exemplar[5] = "510500P2701M08250", 8.25, "99999999"
         quote_rows.append(exemplar)
     source["quotes"].update(total=len(quote_rows), end=len(quote_rows))
-    with pytest.raises(expiry.ExpiryEvidenceConflict, match="证券全集"):
+    with pytest.raises(expiry.ExpiryMasterUnavailable, match="证券全集覆盖不一致"):
         verify(source)
 
 
@@ -210,3 +210,102 @@ def test_duplicate_sse_contract_quote_fields_fail_closed_before_pairing(monkeypa
     monkeypatch.setattr(bot, "fetch_sina_510500_chain", lambda month: pytest.fail("duplicate SSE quote was masked"))
     with pytest.raises(expiry.ExpiryEvidenceConflict, match="重复字段"):
         bot.fetch_510500_chain_with_failover(MONTH)
+
+
+def _native_timed_pair(source, monkeypatch):
+    """Run the exact native parser against the saved quote and master."""
+    received = [datetime.fromisoformat(source["response_received_at"])]
+    proofs = []
+    monkeypatch.setattr(bot, "_now_beijing", lambda: received[0])
+    monkeypatch.setattr(bot, "_sse_quote_json", lambda *a, **k: deepcopy(source["quotes"]))
+    monkeypatch.setattr(bot, "fetch_sse_510500_expiry_master", lambda *a: deepcopy(source["master"]))
+    monkeypatch.setattr(bot.evidence_adapter, "record_expiry_proof", lambda m, d, proof: proofs.append(proof))
+    monkeypatch.setattr(bot, "fetch_sina_510500_chain", lambda *a: pytest.fail("Unexpected independent backup"))
+    return received, proofs
+
+
+def test_pair_rechecks_chain_age_at_cache_and_held_leg_consumption(source, monkeypatch):
+    clock, proof = _native_timed_pair(source, monkeypatch)
+    clock[0] = clock[0].replace(hour=14, minute=49, second=59, microsecond=0)
+    source["quotes"]["time"] = 143000
+    cache = bot._IC_QUOTE_QUERY_CACHE.set({})
+    try:
+        frame, stamp = bot._fetch_510500_chain_for_day(MONTH, DAY)
+        held = "510500P2701M07750"
+        assert bot._quote_row(frame, held, DAY, quote_source=stamp["source"]) is not None
+        assert bot._quote_row(frame, held, quote_source=stamp["source"]) is not None
+        assert bot._quote_row(frame, held, date(2026, 12, 3), quote_source=stamp["source"]) is None
+        clock[0] = clock[0].replace(minute=50, second=0)
+        cached, _ = bot._fetch_510500_chain_for_day(MONTH, DAY)
+        assert bot._quote_row(cached, held, DAY, quote_source=stamp["source"]) is not None
+        clock[0] = clock[0].replace(microsecond=1)
+        with pytest.raises(expiry.ExpiryMasterUnavailable, match="20分钟"):
+            bot._fetch_510500_chain_for_day(MONTH, DAY)
+        assert bot._quote_row(frame, held, DAY, quote_source=stamp["source"]) is None
+        assert len(proof) == 1
+    finally:
+        bot._IC_QUOTE_QUERY_CACHE.reset(cache)
+
+
+def test_recorded_pair_rechecks_age_at_original_consumption(source, monkeypatch):
+    clock, proofs = _native_timed_pair(source, monkeypatch)
+    arrival = clock[0].replace(hour=14, minute=49, second=59, microsecond=0)
+    clock[0] = arrival
+    source["quotes"]["time"] = 143000
+    frame, stamp = bot._fetch_510500_chain_for_day(MONTH, DAY)
+    proof, = proofs
+    assert proof["quote_observed_at"] == arrival.isoformat()
+    for consume, accepted in ((arrival.replace(minute=50, second=0), True),
+                              (arrival.replace(minute=50, second=1), False)):
+        kwargs = dict(as_of=DAY, month=MONTH, model_expiry=EXPIRY,
+                      observation_clock=consume, exchange_session_on_or_after=next_session)
+        if accepted:
+            pd.testing.assert_frame_equal(frame, expiry.verify_recorded_chain(frame, stamp, proof, **kwargs))
+        else:
+            with pytest.raises(expiry.ExpiryMasterUnavailable, match="20分钟"):
+                expiry.verify_recorded_chain(frame, stamp, proof, **kwargs)
+    assert proof["quote_observed_at"] == arrival.isoformat()
+
+
+@pytest.mark.parametrize("removed_from", ["master", "quotes"])
+def test_prior_roster_coverage_only_attempts_independent_backup(source, monkeypatch, removed_from):
+    _, proofs = _native_timed_pair(source, monkeypatch)
+    if removed_from == "master":
+        source["master"]["result"].pop()
+    else:
+        rows = source["quotes"]["list"]
+        rows.pop()
+        source["quotes"].update(total=len(rows), end=len(rows))
+    attempted = []
+
+    def backup(month):
+        attempted.append(month)
+        raise RuntimeError("independent backup audit sentinel")
+
+    monkeypatch.setattr(bot, "fetch_sina_510500_chain", backup)
+    with pytest.raises(RuntimeError, match="证券全集覆盖不一致.*independent backup audit sentinel"):
+        bot._fetch_510500_chain_for_day(MONTH, DAY)
+    assert attempted == [MONTH]
+    assert not proofs
+
+
+@pytest.mark.parametrize("conflicting_field", ["contract", "security"])
+def test_prior_coverage_gap_cannot_hide_shared_identity_conflict(source, monkeypatch, conflicting_field):
+    _, proofs = _native_timed_pair(source, monkeypatch)
+    source["master"]["result"].pop()
+    row = source["quotes"]["list"][0]
+    if conflicting_field == "contract":
+        row[0], row[4] = row[0][:-5] + "09850", 9.85
+    else:
+        row[5] = "99999998"
+    with pytest.raises(expiry.ExpiryEvidenceConflict, match="证券ID、合约代码或行权价冲突"):
+        bot._fetch_510500_chain_for_day(MONTH, DAY)
+    assert not proofs
+
+
+def test_prior_coverage_gap_does_not_excuse_corrupted_raw_projection(source):
+    source["master"]["result"].pop()
+    chain = chain_frame(source)
+    chain.loc[0, "last"] += 1
+    with pytest.raises(expiry.ExpiryEvidenceConflict, match="行情字段冲突"):
+        verify(source, chain)

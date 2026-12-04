@@ -5342,8 +5342,16 @@ def _require_listed_future_quote(
 
 
 def _require_selected_510500_quote_time(
-    row: pd.Series, clock: datetime, market_date: date | None, *, source: str | None = None
+    row: pd.Series, clock: datetime, market_date: date | None, *, source: str | None = None,
+    chain_evidence: dict | None = None,
 ) -> None:
+    if chain_evidence and chain_evidence.get("source") == expiry_evidence.SSE_PAIRED_PROVIDER:
+        observed_at = _iv_observation_clock(clock)
+        reference_day = market_date if market_date is not None else _beijing_clock(observed_at).date()
+        expiry_evidence.validate_sse_paired_quote_time(
+            {"date": chain_evidence.get("as_of"), "time": chain_evidence.get("quote_time")},
+            as_of=reference_day, observed_at=observed_at,
+        )
     if "source_stamp" not in row.index:
         if str(source or "").startswith("新浪"):
             raise RuntimeError("新浪510500期权合约缺少有效逐行时间戳")
@@ -5380,7 +5388,10 @@ def _quote_row(
         return None
     row = rows.iloc[0]
     try:
-        _require_selected_510500_quote_time(row, _now_beijing(), market_date, source=quote_source)
+        _require_selected_510500_quote_time(
+            row, _now_beijing(), market_date, source=quote_source,
+            chain_evidence=frame.attrs.get("expiry_evidence"),
+        )
     except RuntimeError:
         # A stale held leg is missing market evidence, not a global lookup
         # failure.  A changing action must still fail in _require_existing_leg_quote.
@@ -5742,7 +5753,10 @@ def select_ic_put_for_reset(
     premium = pd.to_numeric(selected["last"], errors="coerce")
     if premium is None or pd.isna(premium) or not math.isfinite(premium) or premium <= 0:
         raise TargetPutQuoteUnavailable(str(selected["contract"]), expiry, float(selected["strike"]))
-    _require_selected_510500_quote_time(selected, _now_beijing(), today, source=stamp.get("source"))
+    _require_selected_510500_quote_time(
+        selected, _now_beijing(), today, source=stamp.get("source"),
+        chain_evidence=chain.attrs.get("expiry_evidence"),
+    )
     years = max((expiry - today).days, 1) / 365.0
     iv = _implied_volatility(
         "P",
@@ -6220,6 +6234,8 @@ def _validate_chain_stamp_matches(
         now = clock.astimezone(BEIJING) if clock.tzinfo else clock.replace(tzinfo=BEIJING)
         if observed > now:
             raise RuntimeError(f"{label}行情时间晚于当前运行时间")
+    if stamp.get("expiry_evidence_source") == expiry_evidence.SSE_PAIRED_PROVIDER:
+        expiry_evidence.validate_sse_paired_quote_time(stamp, as_of=reference_day, observed_at=clock)
     return chain_day
 
 
@@ -6606,7 +6622,8 @@ def _v14_ic_short_put_candidate(
         return {"tradable": False, "reason": "target_m1_selected_quote_unavailable",
                 "month": expiry_month, "contract": str(selected["contract"])}
     _require_selected_510500_quote_time(
-        selected, _now_beijing(), signal["market_date"], source=stamp.get("source")
+        selected, _now_beijing(), signal["market_date"], source=stamp.get("source"),
+        chain_evidence=chain.attrs.get("expiry_evidence"),
     )
     years = max((expiry - signal["market_date"]).days, 1) / 365.0
     premium = float(selected["last"])
@@ -6850,7 +6867,10 @@ def _v14_ic_core_overlay(signal: dict[str, Any], anchor: dict[str, Any]) -> None
                             _require_held_ic_put_identity(str(contract), anchor.get("v14_core_put_security_id"), exact.iloc[0], day)
                         except RuntimeError as identity_error:
                             raise held_put_close.HeldPutCloseConflict(str(identity_error)) from identity_error
-                        _require_selected_510500_quote_time(exact.iloc[0], _now_beijing(), day, source=stamp.get("source"))
+                        _require_selected_510500_quote_time(
+                            exact.iloc[0], _now_beijing(), day, source=stamp.get("source"),
+                            chain_evidence=chain.attrs.get("expiry_evidence"),
+                        )
                 held = _quote_row(chain, str(contract), day, quote_source=stamp.get("source"))
                 if held is None or not math.isfinite(float(held["last"])) or float(held["last"]) <= 0:
                     raise RuntimeError("IC独立核心Put缺少有效当日报价")
