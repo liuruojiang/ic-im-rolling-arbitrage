@@ -4533,13 +4533,14 @@ def fetch_510500_quote_with_failover(reference_day: date | None = None) -> dict[
     raise _source_failure_error("510500ETF所有来源均不可用；" + "；".join(failures), errors) from errors[-1]
 
 
-def _sina_put_detail_batches(ids: list[str]) -> list[tuple[str, str]]:
+def _sina_put_detail_batches(ids: list[str], *, identity=False) -> list[tuple[str, str]]:
     packets = []
     size = _SINA_OPTION_QUOTE_BATCH_SIZE
     if type(size) is not int or not 1 <= size <= 64:
         raise RuntimeError("新浪510500 Put技术批大小无效")
     def fetch_batch(batch):
-        url = "https://hq.sinajs.cn/list=" + ",".join("CON_OP_" + value for value in batch)
+        param = "CON_SO_" if identity else "CON_OP_"
+        url = "https://hq.sinajs.cn/list=" + ",".join(param + value for value in batch)
         for attempt in range(2):
             try:
                 raw = _public_quote_bytes(url, "新浪510500 Put分批详情")
@@ -4547,7 +4548,7 @@ def _sina_put_detail_batches(ids: list[str]) -> list[tuple[str, str]]:
             except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
                 if attempt:
                     raise
-        values = _exact_quote_variables(raw, "hq_str_CON_OP_")
+        values = _exact_quote_variables(raw, "hq_str_" + param)
         if set(values) != set(batch):
             raise RuntimeError("新浪510500 Put分批证券集合缺失或未请求，禁止跳选其他行权价")
         return list(values.items())
@@ -4666,11 +4667,27 @@ def fetch_sina_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str
     returned_ids = [security_id for security_id, _ in packets]
     if len(returned_ids) != len(set(returned_ids)) or set(returned_ids) != set(ids):
         raise RuntimeError("新浪510500 Put证券集合缺失、未请求或重复，禁止跳选其他行权价")
+    ref_day = _OPTION_CHAIN_REFERENCE_DAY.get()
+    split = None
+    split_strikes = None
+    # A positive but incomplete legacy record is never treated as a new schema.
+    # Enrich only the observed missing style/zero-strike schema for all Put rows.
+    missing_terms = all(len(f) == 51 and f[43] == "" and f[7] == "0.0000"
+                        for _, detail in packets if (f := detail.split(",")))
+    if ref_day is not None and ref_day >= date(2026, 12, 4) and missing_terms:
+        raw_close = _sse_quote_json(f"v1/sho/list/tstyle/510500_{month}",
+                                    {"select": "contractid,last,chg_rate,presetpx,exepx,code",
+                                     "order": "contractid,ase"})
+        identities = dict(_sina_put_detail_batches(ids, identity=True))
+        split = {"identities": identities, "sse_close": raw_close}
+        split_strikes = expiry_evidence.sina_split_put_strikes(
+            packets, identities, raw_close, as_of=ref_day, month="20" + yy + month,
+            observed_at=_iv_observation_clock(_now_beijing()))
     expected_expiry = _fourth_wednesday(2000 + int(yy), int(month))
     contracts: set[str] = set()
     for security_id, payload in packets:
         fields = payload.split(",")
-        if len(fields) <= 46 or fields[43] not in {"M", "A"} or fields[45] != "P":
+        if len(fields) <= 46 or (split_strikes is None and fields[43] not in {"M", "A"}) or fields[45] != "P":
             raise RuntimeError("新浪510500 Put详情字段或合约类型不一致")
         if fields[36].strip() != "510500":
             raise RuntimeError("新浪510500 Put详情标的证券不一致")
@@ -4678,7 +4695,7 @@ def fetch_sina_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str
         if expiry != expected_expiry.strftime("%Y%m%d"):
             raise RuntimeError("新浪510500 Put详情完整到期日与目标月份日历不一致")
         try:
-            strike = float(fields[7])
+            strike = float(split_strikes[security_id]) if split_strikes is not None else float(fields[7])
             # CON_OP [2] is the latest trade; [3] is the current ask.
             # Last may legitimately be outside a subsequently changed spread.
             last = float(fields[2])
@@ -4687,7 +4704,7 @@ def fetch_sina_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str
             raise RuntimeError("新浪510500 Put详情含无效价格或时间戳") from exc
         if not (math.isfinite(strike) and math.isfinite(last) and strike > 0 and last >= 0):
             raise RuntimeError("新浪510500 Put详情含非有限价格或行权价")
-        style = fields[43]
+        style = "M" if split_strikes is not None else fields[43]
         if style == "A":
             # Adjustment changes actual strike/unit, but SSE retains the
             # ORIGINAL strike digits in the trading code. CON_OP does not
@@ -4732,11 +4749,13 @@ def fetch_sina_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str
         evidence_adapter.record_expiry_proof(yy + month, reference_day, {
             "revision": expiry_evidence.REVISION, "provider": "Sina",
             "day": reference_day.isoformat(), "month": "20" + yy + month,
-            "listed_ids": ids, "packets": packets})
+            "listed_ids": ids, "packets": packets,
+            **({"split_identity": split} if split is not None else {})})
     return frame, {
         "date": source_day,
         "time": source_time,
-        "source": "新浪财经期权详报价（上交所回退）",
+        "source": ("新浪财经期权详报价（收盘合约身份与上交所验证）" if split is not None
+                   else "新浪财经期权详报价（上交所回退）"),
     }
 
 
