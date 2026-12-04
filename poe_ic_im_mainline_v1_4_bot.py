@@ -4361,6 +4361,8 @@ def _sse_quote_json(path: str, params: dict[str, Any]) -> dict[str, Any]:
             raw = _bounded_response_bytes(response, "上交所行情")
         else:
             raw = _response_with_size_limit(response, "上交所行情")
+        if path.startswith("v1/sho/list/tstyle/510500_"):
+            return json.loads(raw, object_pairs_hook=expiry_evidence.unique_object)
         return json.loads(raw)
     finally:
         close = getattr(response, "close", None)
@@ -4596,28 +4598,48 @@ def fetch_sse_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str]
             "order": "contractid,ase",
         },
     )
+    observed_at = _iv_observation_clock(_now_beijing())
     rows = sse_identity.validate_chain_rows(payload, f"{yy}{month}")
     columns = ["contract", "last", "chg_rate", "pre_settle", "strike", "security_id"]
     frame = _numeric_frame(pd.DataFrame(rows, columns=columns), skip=("contract", "security_id"))
     reference_day = _OPTION_CHAIN_REFERENCE_DAY.get() or adjusted_put_migration.day(payload.get("date"))
     if reference_day >= expiry_evidence.EFFECTIVE_SIGNAL_DATE:
         master = fetch_sse_510500_expiry_master(yy + month, reference_day)
-        frame = expiry_evidence.verify_sse_chain(
-            frame, master, as_of=reference_day, month="20" + yy + month,
-            model_expiry=_fourth_wednesday(2000 + int(yy), int(month)),
-            observation_clock=_iv_observation_clock(_now_beijing()),
-            exchange_session_on_or_after=lambda day: _roll_forward_exchange_day(day, require_official=True),
-            next_exchange_session=(_roll_forward_exchange_day(reference_day + timedelta(days=1), require_official=True)
-                                   if reference_day >= expiry_evidence.NEXT_SESSION_LISTING_EFFECTIVE_DATE else None))
-        evidence_adapter.record_expiry_proof(yy + month, reference_day, {
+        model_expiry = _fourth_wednesday(2000 + int(yy), int(month))
+        proof = {
             "revision": expiry_evidence.REVISION, "provider": "SSE",
-            "day": reference_day.isoformat(), "month": "20" + yy + month,
-            "payload": master})
-    return frame, {
+            "day": reference_day.isoformat(), "month": "20" + yy + month, "payload": master,
+        }
+        def exchange_next(day):
+            return _roll_forward_exchange_day(day, require_official=True)
+
+        try:
+            frame = expiry_evidence.verify_sse_chain(
+                frame, master, as_of=reference_day, month="20" + yy + month,
+                model_expiry=model_expiry, observation_clock=_iv_observation_clock(_now_beijing()),
+                exchange_session_on_or_after=exchange_next,
+                next_exchange_session=(exchange_next(reference_day + timedelta(days=1))
+                                       if reference_day >= expiry_evidence.NEXT_SESSION_LISTING_EFFECTIVE_DATE else None))
+        except expiry_evidence.ExpiryMasterUnavailable:
+            if (reference_day < expiry_evidence.NEXT_SESSION_LISTING_EFFECTIVE_DATE
+                    or _market_phase(observed_at) != "盘中"):
+                raise
+            frame = expiry_evidence.verify_sse_paired_chain(
+                frame, master, payload, as_of=reference_day, month="20" + yy + month,
+                model_expiry=model_expiry, quote_observed_at=observed_at,
+                exchange_session_on_or_after=exchange_next)
+            proof.update(provider=expiry_evidence.SSE_PAIRED_PROVIDER, quotes=payload,
+                         quote_observed_at=observed_at.isoformat())
+        evidence_adapter.record_expiry_proof(yy + month, reference_day, proof)
+    stamp = {
         "date": str(payload.get("date", "")),
         "time": _sse_session_time(payload.get("time"), "上交所510500期权链"),
         "source": "上交所行情接口",
     }
+    terms = frame.attrs.get("expiry_evidence", {})
+    if terms.get("source") == expiry_evidence.SSE_PAIRED_PROVIDER:
+        stamp.update(expiry_evidence_source=terms["source"], identity_master_date=terms["master_date"])
+    return frame, stamp
 
 
 def fetch_sina_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str]]:
@@ -8162,6 +8184,10 @@ def _build_live_trade_signal(
         chain_label = f"{sse_stamp.get('source', '上交所')}510500期权链"
         etf_label = str(etf.get("source", "上交所510500ETF"))
         data_notes.append(f"期权链实际来源：{sse_stamp.get('source', '上交所')}；ETF现价实际来源：{etf_label}")
+        if sse_stamp.get("expiry_evidence_source") == expiry_evidence.SSE_PAIRED_PROVIDER:
+            data_notes.append(
+                f"IC期权链报价来自上交所当日完整行情；静态合约身份来自"
+                f"{sse_stamp['identity_master_date']}前一交易日官方主表；仅用于盘中")
         chain_day = _validate_market_stamp(chain_label, sse_stamp["date"], clock)
         etf_day = _validate_market_stamp(etf_label, etf["date"], clock)
         _require_intraday_bridge_source_day(

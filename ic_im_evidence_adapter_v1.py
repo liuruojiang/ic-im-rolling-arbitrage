@@ -363,6 +363,8 @@ def validate_chain(strategy, value, month, day, clock):
                 frame, stamp, proof, as_of=day, month="20" + canonical,
                 observation_clock=clock,
                 model_expiry=strategy._fourth_wednesday(2000+int(canonical[:2]), int(canonical[2:])),
+                exchange_session_on_or_after=lambda day: strategy._roll_forward_exchange_day(
+                    day, require_official=True),
                 next_exchange_session=(strategy._roll_forward_exchange_day(day + timedelta(days=1), require_official=True)
                                        if day >= expiry_evidence.NEXT_SESSION_LISTING_EFFECTIVE_DATE else None))
         except (expiry_evidence.ExpiryEvidenceConflict, expiry_evidence.ExpiryMasterUnavailable,
@@ -755,6 +757,8 @@ def _require_original_reader(reader, product, day, zone, strategy=None):
                 proof = reader.call("ic.expiry", _expiry_key(month, day))
                 expiry_evidence.verify_recorded_chain(
                     frame, stamp, proof, as_of=day, month="20"+month, observation_clock=closed,
+                    exchange_session_on_or_after=(None if strategy is None else
+                        lambda day: strategy._roll_forward_exchange_day(day, require_official=True)),
                     next_exchange_session=(strategy._roll_forward_exchange_day(day + timedelta(days=1), require_official=True)
                                            if strategy is not None and day >= expiry_evidence.NEXT_SESSION_LISTING_EFFECTIVE_DATE
                                            else None))
