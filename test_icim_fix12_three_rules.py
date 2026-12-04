@@ -1,6 +1,6 @@
 """FIX12 regression probes; controlled transition quotes are fixture data."""
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 import pytest
@@ -153,6 +153,15 @@ def test_ic_keeps_independent_core_put_on_protected_route(route):
 def test_short_entry_cap_survives_two_ledger_appends_and_restart(monkeypatch, tmp_path):
     from ic_im_put_execution_v1 import project_short_open
 
+    class LedgerClock(datetime):
+        day = DAY
+
+        @classmethod
+        def now(cls, tz=None):
+            current = datetime.combine(cls.day, time(18), tzinfo=bot.BEIJING)
+            return current.astimezone(tz) if tz is not None else current.replace(tzinfo=None)
+
+    monkeypatch.setattr(state, "datetime", LedgerClock)
     # Keep the signed opening and continuation path intact while isolating
     # the grid-source contract in the separate date-aware grid test.
     monkeypatch.setattr(bot.fear_grid, "EFFECTIVE_SIGNAL_DATE", date(2100, 1, 1))
@@ -176,6 +185,11 @@ def test_short_entry_cap_survives_two_ledger_appends_and_restart(monkeypatch, tm
     signals = {"IM": close, "IC": old_fixture._signal("IC", anchors["IC"], DAY)}
     for signal in signals.values():
         signal["v14_opening_events"] = []
+    LedgerClock.day = NEXT
+    with pytest.raises(RuntimeError, match="跨日网格必须由信号日原件"):
+        store.append_confirmed_signals(before, signals)
+    assert store.load_latest()["digest"] == before["digest"]
+    LedgerClock.day = DAY
     record = store.append_confirmed_signals(before, signals)
     held = state.anchors_from_record(state.StateStore(tmp_path).load_latest())
     im = held["IM"]
@@ -200,6 +214,7 @@ def test_short_entry_cap_survives_two_ledger_appends_and_restart(monkeypatch, tm
                v14_ordinary_put_open_plan=ordinary_plan, v14_ordinary_put_open_prices=[core_price])
     other = old_fixture._signal("IC", held["IC"], NEXT)
     other["v14_opening_events"] = []
+    LedgerClock.day = NEXT
     store.append_confirmed_signals(record, {"IM": end, "IC": other})
     final = state.anchors_from_record(state.StateStore(tmp_path).load_latest())["IM"]
     assert final["verified_core_put_qty_normalized"] == final["v14_short_put_qty_normalized"] == 1.5
