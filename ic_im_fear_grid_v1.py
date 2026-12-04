@@ -1094,7 +1094,7 @@ def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str
         }
         legacy_text = f"{value:g}（数据日{data_day}）" if value is not None else "N/A（缺少合格读数）"
         composite_text = f"{composite_value:g}（数据日{latest_day}）" if composite_value is not None else "N/A"
-        warnings.append(f"旧版六项情绪（现列short_term_sentiment）：{legacy_text}，用于原网格25/50阈值；"
+        warnings.append(f"旧版六项情绪（现列short_term_sentiment）：{legacy_text}，用于信号日适用的网格规则；"
                         f"新增综合恐贪：{composite_text}，仅观察，不参与网格；新版双侧状态{composite_quality}；"
                         f"页面更新时间{updated.isoformat(timespec='minutes') if updated else 'N/A'}；"
                         "源站可能修订旧口径历史值，原账本原值不回写。")

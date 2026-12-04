@@ -48,5 +48,7 @@ def test_conflicting_supplement_fails_closed(close_data, bad):
         close_data["identities"]["10012634"] = ",".join(old)
     else:
         close_data["packets"].append(close_data["packets"][0])
-    with pytest.raises(expiry.ExpiryEvidenceConflict):
+    failure = (expiry.ExpiryMasterUnavailable if bad in {"prior_day", "intraday"}
+               else expiry.ExpiryEvidenceConflict)
+    with pytest.raises(failure):
         terms(close_data)

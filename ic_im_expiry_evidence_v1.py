@@ -13,6 +13,8 @@ REVISION = "expiry_source_completion_20261112_v3"
 EFFECTIVE_SIGNAL_DATE = date(2026, 11, 12)
 SSE_PAIRED_PROVIDER = "SSE_current_quote_previous_session_master"
 SSE_PAIRED_MAX_DELAY = timedelta(minutes=20)
+SSE_SESSION_CLOCK_EFFECTIVE_DATE = date(2026, 12, 3)
+SINA_SPLIT_EFFECTIVE_DATE = date(2026, 12, 4)
 NEXT_SESSION_LISTING_EFFECTIVE_DATE = date(2026, 11, 20)
 CFFEX_RULE_SOURCES = (
     "https://www.cffex.com.cn/u/cms/www/oldsys/W020150327602765131821.pdf",
@@ -148,6 +150,40 @@ def _paired_intraday_time(value):
     return time(9, 30) <= value < time(11, 30) or time(13, 0) <= value < time(15, 0)
 
 
+def _sse_quote_clock(payload):
+    raw_day, raw_time = str(payload["date"]), str(payload["time"])
+    if (re.fullmatch(r"(?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})", raw_day) is None
+            or re.fullmatch(r"[0-9]{6}", raw_time) is None):
+        raise ValueError("malformed SSE quote clock")
+    return date.fromisoformat(raw_day), datetime.strptime(raw_time, "%H%M%S").time()
+
+
+def validate_sse_option_quote_time(payload, *, as_of, observed_at, close_only=False):
+    """Require an observed close or a recent quote in the same trading session."""
+    if payload is None or (isinstance(payload, dict) and (payload.get("date") is None or payload.get("time") is None)):
+        raise ExpiryMasterUnavailable("未取得带日期及时间的上交所510500期权行情")
+    try:
+        quote_day, clock = _sse_quote_clock(payload)
+        if observed_at.utcoffset() is None:
+            raise ValueError("missing observation timezone")
+        observed = observed_at.astimezone(ZoneInfo("Asia/Shanghai"))
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ExpiryEvidenceConflict("上交所510500期权行情日期或时间格式无效") from exc
+    quote_time = datetime.combine(quote_day, clock, observed.tzinfo)
+    if quote_day > as_of or quote_time > observed:
+        raise ExpiryEvidenceConflict("上交所510500期权行情晚于信号日或实际观察时刻")
+    if quote_day != as_of:
+        raise ExpiryMasterUnavailable("上交所510500期权行情尚未更新至信号日")
+    if close_only or observed.date() > as_of or observed.time() >= time(15):
+        if clock < time(15):
+            raise ExpiryMasterUnavailable("上交所510500期权尚无同日收盘行情")
+    elif (not _paired_intraday_time(observed.time()) or not _paired_intraday_time(clock)
+          or (clock < time(13)) != (observed.time() < time(13))
+          or observed - quote_time > SSE_PAIRED_MAX_DELAY):
+        raise ExpiryMasterUnavailable("上交所510500期权行情不在同一连续交易时段或超过20分钟")
+    return quote_time
+
+
 def validate_sse_paired_quote_time(quotes, *, as_of, observed_at):
     """Return chain time only when the receipt or consumption clock proves freshness."""
     zone = ZoneInfo("Asia/Shanghai")
@@ -262,18 +298,25 @@ def verify_sse_paired_chain(frame, master, quotes, *, as_of, month, model_expiry
     }
     return result
 
+def sina_split_details_missing_terms(packets):
+    """Match the known 51-field CON_OP schema that omits both contract terms."""
+    return bool(packets) and all(
+        isinstance(detail, str) and len(fields := detail.split(",")) == 51
+        and fields[43] == "" and fields[7] == "0.0000"
+        for _, detail in packets
+    )
+
+
 def sina_split_put_strikes(packets, identities, quote, *, as_of, month, observed_at):
     """Authenticate blank Sina option terms using the independently dated SSE close."""
-    if (type(as_of) is not date or as_of < date(2026, 12, 4) or observed_at.utcoffset() is None
-            or not isinstance(quote, dict)
-            or str(quote.get("date")).replace("-", "") != as_of.strftime("%Y%m%d")):
-        raise ExpiryEvidenceConflict("新浪缺字段佐证必须是同日上交所行情")
+    if (type(as_of) is not date or as_of < SINA_SPLIT_EFFECTIVE_DATE
+            or not sina_split_details_missing_terms(packets)):
+        raise ExpiryEvidenceConflict("新浪缺字段详情不符合已核验报文形态")
+    validate_sse_option_quote_time(quote, as_of=as_of, observed_at=observed_at, close_only=True)
+    if quote.get("list") == [] and all(type(quote.get(key)) is int and quote[key] == 0
+                                        for key in ("total", "begin", "end")):
+        raise ExpiryMasterUnavailable("上交所已返回同日收盘时刻，但未提供510500期权报价")
     try:
-        quote_clock = datetime.strptime(str(quote.get("time")), "%H%M%S").time()
-        received = observed_at.astimezone(ZoneInfo("Asia/Shanghai"))
-        quote_time = datetime.combine(as_of, quote_clock, received.tzinfo)
-        if quote_clock < time(15) or quote_time > received:
-            raise ValueError("not an observed close")
         projected = sse_identity.validate_chain_rows(quote, month[2:])
     except (TypeError, ValueError, RuntimeError, AttributeError) as exc:
         raise ExpiryEvidenceConflict("新浪缺字段佐证的上交所收盘行情无效") from exc
@@ -288,16 +331,13 @@ def sina_split_put_strikes(packets, identities, quote, *, as_of, month, observed
             fields = detail.split(",")
             identity = identities[security_id].split(",")
             contract, sse_price, strike = official[security_id][0], official[security_id][1], official[security_id][4]
-            if (len(fields) <= 46 or fields[36].strip() != "510500" or fields[45] != "P"
+            if (fields[36].strip() != "510500" or fields[45] != "P"
                     or len(identity) != 17 or identity[12] != contract or identity[16] != "M"
-                    or re.fullmatch(rf"510500P{month[2:]}M[0-9]{{5}}", contract) is None
-                    or fields[43] not in {"", "M"}
-                    or not Decimal(fields[7]).is_finite()):
+                    or re.fullmatch(rf"510500P{month[2:]}M[0-9]{{5}}", contract) is None):
                 raise ValueError("invalid identity or explicit contract type")
             strike = terms_parser.number(strike, positive=True)
-            detail_strike = Decimal(fields[7])
             if (terms_parser.number(identity[13], positive=True) != strike
-                    or Decimal(contract[-5:]) / 1000 != strike or detail_strike not in {0, strike}
+                    or Decimal(contract[-5:]) / 1000 != strike
                     or terms_parser.number(fields[2]) != terms_parser.number(sse_price)):
                 raise ValueError("price or strike conflict")
             strikes[security_id] = strike
@@ -318,6 +358,8 @@ def verify_recorded_chain(frame, stamp, proof, *, as_of, month, observation_cloc
     if provider == "SSE":
         if stamp.get("source") != "上交所行情接口" or stamp.get("expiry_evidence_source") == SSE_PAIRED_PROVIDER:
             raise ExpiryEvidenceConflict("原日期权链与SSE到期来源不一致")
+        if as_of >= SSE_SESSION_CLOCK_EFFECTIVE_DATE:
+            validate_sse_option_quote_time(stamp, as_of=as_of, observed_at=observation_clock)
         try:
             actual = terms_parser.day(proof["payload"]["result"][0]["EXPIRE_DATE"])
         except (KeyError, IndexError, TypeError, RuntimeError) as exc:
