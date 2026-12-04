@@ -4631,6 +4631,13 @@ def fetch_sse_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str]
                 exchange_session_on_or_after=exchange_next)
             proof.update(provider=expiry_evidence.SSE_PAIRED_PROVIDER, quotes=payload,
                          quote_observed_at=observed_at.isoformat())
+        if reference_day >= expiry_evidence.SSE_SESSION_CLOCK_EFFECTIVE_DATE:
+            try:
+                expiry_evidence.validate_sse_option_quote_time(payload, as_of=reference_day, observed_at=observed_at)
+            except expiry_evidence.ExpiryEvidenceConflict as exc:
+                # Master/contract conflicts were checked before deciding if
+                # an independent provider can replace a malformed quote clock.
+                raise expiry_evidence.ExpiryMasterUnavailable(str(exc)) from exc
         evidence_adapter.record_expiry_proof(yy + month, reference_day, proof)
     stamp = {
         "date": str(payload.get("date", "")),
@@ -4672,12 +4679,13 @@ def fetch_sina_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str
     split_strikes = None
     # A positive but incomplete legacy record is never treated as a new schema.
     # Enrich only the observed missing style/zero-strike schema for all Put rows.
-    missing_terms = all(len(f) == 51 and f[43] == "" and f[7] == "0.0000"
-                        for _, detail in packets if (f := detail.split(",")))
-    if ref_day is not None and ref_day >= date(2026, 12, 4) and missing_terms:
+    if (ref_day is not None and ref_day >= expiry_evidence.SINA_SPLIT_EFFECTIVE_DATE
+            and expiry_evidence.sina_split_details_missing_terms(packets)):
         raw_close = _sse_quote_json(f"v1/sho/list/tstyle/510500_{month}",
                                     {"select": "contractid,last,chg_rate,presetpx,exepx,code",
                                      "order": "contractid,ase"})
+        expiry_evidence.validate_sse_option_quote_time(
+            raw_close, as_of=ref_day, observed_at=_iv_observation_clock(_now_beijing()), close_only=True)
         identities = dict(_sina_put_detail_batches(ids, identity=True))
         split = {"identities": identities, "sse_close": raw_close}
         split_strikes = expiry_evidence.sina_split_put_strikes(
@@ -5386,9 +5394,7 @@ def _require_selected_510500_quote_time(
     now = _iv_observation_clock(now)
     close_confirmed = stamp.date() < now.date() or _market_phase(now) == "收盘后"
     try:
-        # Sina fallback has per-contract timestamps, so selected core/candidate
-        # rows must pass the 20-minute gate. SSE's aggregate source cannot
-        # supply equivalent row-level evidence; the stricter fallback is intentional.
+        # Check the selected Sina row independently of its aggregate timestamp.
         _validate_iv_monitor_times(stamp.date(), stamp, stamp, now, close_confirmed)
     except ValueError as exc:
         raise RuntimeError("新浪510500期权合约报价时间不满足20分钟新鲜度") from exc
@@ -6255,6 +6261,9 @@ def _validate_chain_stamp_matches(
             raise RuntimeError(f"{label}行情时间晚于当前运行时间")
     if stamp.get("expiry_evidence_source") == expiry_evidence.SSE_PAIRED_PROVIDER:
         expiry_evidence.validate_sse_paired_quote_time(stamp, as_of=reference_day, observed_at=clock)
+    elif (reference_day >= expiry_evidence.SSE_SESSION_CLOCK_EFFECTIVE_DATE
+          and stamp.get("source") == "上交所行情接口"):
+        expiry_evidence.validate_sse_option_quote_time(stamp, as_of=reference_day, observed_at=clock)
     return chain_day
 
 

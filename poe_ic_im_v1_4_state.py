@@ -301,6 +301,16 @@ def validate_delivery_values(
     # Frozen older records can be sparse. From the published policy date,
     # delivery and ledger writes share the same option boundary checks.
     day = signal.get("market_date")
+    option = signal.get("iv_monitor_evidence")
+    if (product == "IC" and signal["close_confirmed"] and day is not None
+            and isinstance(option, dict) and option.get("source") == "上交所行情接口"):
+        session_day = _as_day(day, "IC期权报价信号日")
+        if session_day >= strategy.expiry_evidence.SSE_SESSION_CLOCK_EFFECTIVE_DATE:
+            strategy.expiry_evidence.validate_sse_option_quote_time(
+                {"date": option.get("quote_date"), "time": option.get("quote_time")},
+                as_of=session_day, observed_at=datetime.combine(session_day, time.max, strategy.BEIJING),
+                close_only=True,
+            )
     if day is not None and _as_day(day, "网格信号日") >= strategy.fear_grid.EFFECTIVE_SIGNAL_DATE:
         validate_fear_grid_signal(
             signal, product, historical_record=historical_record, check_grid=False
