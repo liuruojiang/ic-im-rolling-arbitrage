@@ -262,6 +262,50 @@ def verify_sse_paired_chain(frame, master, quotes, *, as_of, month, model_expiry
     }
     return result
 
+def sina_split_put_strikes(packets, identities, quote, *, as_of, month, observed_at):
+    """Authenticate blank Sina option terms using the independently dated SSE close."""
+    if (type(as_of) is not date or as_of < date(2026, 12, 4) or observed_at.utcoffset() is None
+            or not isinstance(quote, dict)
+            or str(quote.get("date")).replace("-", "") != as_of.strftime("%Y%m%d")):
+        raise ExpiryEvidenceConflict("新浪缺字段佐证必须是同日上交所行情")
+    try:
+        quote_clock = datetime.strptime(str(quote.get("time")), "%H%M%S").time()
+        received = observed_at.astimezone(ZoneInfo("Asia/Shanghai"))
+        quote_time = datetime.combine(as_of, quote_clock, received.tzinfo)
+        if quote_clock < time(15) or quote_time > received:
+            raise ValueError("not an observed close")
+        projected = sse_identity.validate_chain_rows(quote, month[2:])
+    except (TypeError, ValueError, RuntimeError, AttributeError) as exc:
+        raise ExpiryEvidenceConflict("新浪缺字段佐证的上交所收盘行情无效") from exc
+    official = {str(row[5]): row for row in projected if str(row[0]).startswith("510500P")}
+    expected = {item[0] for item in packets}
+    if (not isinstance(identities, dict) or set(identities) != expected
+            or len(expected) != len(packets) or set(official) != expected):
+        raise ExpiryEvidenceConflict("新浪两份数据与上交所当日Put证券全集不一致")
+    strikes = {}
+    for security_id, detail in packets:
+        try:
+            fields = detail.split(",")
+            identity = identities[security_id].split(",")
+            contract, sse_price, strike = official[security_id][0], official[security_id][1], official[security_id][4]
+            if (len(fields) <= 46 or fields[36].strip() != "510500" or fields[45] != "P"
+                    or len(identity) != 17 or identity[12] != contract or identity[16] != "M"
+                    or re.fullmatch(rf"510500P{month[2:]}M[0-9]{{5}}", contract) is None
+                    or fields[43] not in {"", "M"}
+                    or not Decimal(fields[7]).is_finite()):
+                raise ValueError("invalid identity or explicit contract type")
+            strike = terms_parser.number(strike, positive=True)
+            detail_strike = Decimal(fields[7])
+            if (terms_parser.number(identity[13], positive=True) != strike
+                    or Decimal(contract[-5:]) / 1000 != strike or detail_strike not in {0, strike}
+                    or terms_parser.number(fields[2]) != terms_parser.number(sse_price)):
+                raise ValueError("price or strike conflict")
+            strikes[security_id] = strike
+        except (IndexError, KeyError, AttributeError, TypeError, ValueError, RuntimeError, InvalidOperation) as exc:
+            raise ExpiryEvidenceConflict(f"新浪详情、身份与上交所收盘字段冲突: {security_id}") from exc
+    return strikes
+
+
 def verify_recorded_chain(frame, stamp, proof, *, as_of, month, observation_clock,
                           model_expiry=None, next_exchange_session=None,
                           exchange_session_on_or_after=None):
@@ -320,6 +364,15 @@ def verify_recorded_chain(frame, stamp, proof, *, as_of, month, observation_cloc
                 or any(not isinstance(s, str) or re.fullmatch(r"[0-9]{8}", s) is None for s in ids)
                 or not isinstance(packets, list) or len(packets) != len(ids)):
             raise ExpiryEvidenceConflict("原日Sina挂牌/详情集合无效")
+        split = proof.get("split_identity")
+        split_strikes = None
+        if split is not None:
+            if not isinstance(split, dict) or set(split) != {"identities", "sse_close"}:
+                raise ExpiryEvidenceConflict("原日Sina缺字段佐证归档无效")
+            if any(not isinstance(packet, (list, tuple)) or len(packet) != 2 for packet in packets):
+                raise ExpiryEvidenceConflict("原日Sina详情报文结构无效")
+            split_strikes = sina_split_put_strikes(packets, split["identities"], split["sse_close"],
+                                                   as_of=as_of, month=month, observed_at=observation_clock)
         parsed, seen, actuals = {}, set(), set()
         for packet in packets:
             if not isinstance(packet, (list, tuple)) or len(packet) != 2:
@@ -330,11 +383,11 @@ def verify_recorded_chain(frame, stamp, proof, *, as_of, month, observation_cloc
             seen.add(security)
             fields = text.split(",")
             if (len(fields) <= 46 or fields[36].strip() != "510500"
-                    or fields[43] not in {"M", "A"} or fields[45] != "P"):
+                    or (split_strikes is None and fields[43] not in {"M", "A"}) or fields[45] != "P"):
                 raise ExpiryEvidenceConflict("原日Sina详情标的/类型无效")
             try:
                 actual = terms_parser.day(fields[46])
-                strike = terms_parser.number(fields[7], positive=True)
+                strike = split_strikes[security] if split_strikes is not None else terms_parser.number(fields[7], positive=True)
                 price = terms_parser.number(fields[2])
                 observed = datetime.strptime(fields[32], "%Y-%m-%d %H:%M:%S").replace(
                     tzinfo=observation_clock.tzinfo)
@@ -343,7 +396,7 @@ def verify_recorded_chain(frame, stamp, proof, *, as_of, month, observation_cloc
             if (actual.strftime("%Y%m") != month or observed > observation_clock):
                 raise ExpiryEvidenceConflict("原日Sina实际月份、行情日或观察时间冲突")
             actuals.add(actual)
-            if fields[43] == "M":
+            if split_strikes is not None or fields[43] == "M":
                 contract = f"510500P{month[2:]}M{int(round(float(strike)*1000)):05d}"
                 if strike != terms_parser.number(int(round(float(strike)*1000))/1000):
                     raise ExpiryEvidenceConflict("原日Sina标准行权价精度冲突")
