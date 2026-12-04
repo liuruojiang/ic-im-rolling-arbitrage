@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
 import re
 from zoneinfo import ZoneInfo
 
 import ic_im_adjusted_put_migration_v1 as terms_parser
+import ic_im_sse_contract_identity_v1 as sse_identity
 
 REVISION = "expiry_source_completion_20261112_v3"
 EFFECTIVE_SIGNAL_DATE = date(2026, 11, 12)
+SSE_PAIRED_PROVIDER = "SSE_current_quote_previous_session_master"
+SSE_PAIRED_MAX_DELAY = timedelta(minutes=20)
 NEXT_SESSION_LISTING_EFFECTIVE_DATE = date(2026, 11, 20)
 CFFEX_RULE_SOURCES = (
     "https://www.cffex.com.cn/u/cms/www/oldsys/W020150327602765131821.pdf",
@@ -140,8 +144,114 @@ def verify_sse_chain(frame, payload, *, as_of, month, model_expiry, observation_
     return result
 
 
+def _paired_intraday_time(value):
+    return time(9, 30) <= value < time(11, 30) or time(13, 0) <= value < time(15, 0)
+
+
+def _paired_quote_stamp(quotes, *, as_of, observed_at):
+    zone = ZoneInfo("Asia/Shanghai")
+    if not isinstance(observed_at, datetime) or observed_at.utcoffset() is None:
+        raise ExpiryMasterUnavailable("SSE双证据缺少带时区的行情接收时刻")
+    observed = observed_at.astimezone(zone)
+    if not _paired_intraday_time(observed.time()):
+        raise ExpiryMasterUnavailable("SSE双证据只接受连续交易时段内的真实盘中接收")
+    try:
+        quote_day = terms_parser.day(quotes["date"])
+        raw_time = str(quotes["time"])
+        if not re.fullmatch(r"[0-9]{1,6}", raw_time):
+            raise ValueError("invalid clock")
+        clock = datetime.strptime(raw_time.zfill(6), "%H%M%S").time()
+    except (KeyError, RuntimeError, TypeError, ValueError) as exc:
+        raise ExpiryMasterUnavailable("SSE双证据缺少有效当日行情时间") from exc
+    if quote_day != as_of or observed.date() != as_of:
+        raise ExpiryMasterUnavailable("SSE双证据行情错日")
+    if not _paired_intraday_time(clock) or (clock < time(13)) != (observed.time() < time(13)):
+        raise ExpiryMasterUnavailable("SSE双证据行情与接收必须处于同一连续交易时段")
+    delay = observed - datetime.combine(as_of, clock, tzinfo=zone)
+    if delay < timedelta(0) or delay > SSE_PAIRED_MAX_DELAY:
+        raise ExpiryMasterUnavailable("SSE双证据行情晚于实际接收时刻或超过20分钟新鲜度")
+    return raw_time.zfill(6)
+
+
+def _paired_quote_value(value):
+    """Numeric comparison with optional, explicitly missing daily fields."""
+    if value is None or type(value) is str and not value.strip():
+        return None
+    if isinstance(value, bool):
+        raise ExpiryEvidenceConflict("SSE双证据行情数值不能为布尔值")
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ExpiryEvidenceConflict("SSE双证据行情数值无效") from exc
+    if number.is_nan():
+        return None
+    if not number.is_finite():
+        raise ExpiryEvidenceConflict("SSE双证据行情数值非有限")
+    return number
+
+
+def verify_sse_paired_chain(frame, master, quotes, *, as_of, month, model_expiry,
+                            quote_observed_at, exchange_session_on_or_after):
+    """Bind current exchange quotes to a preceding exchange session's static terms."""
+    if (type(as_of) is not date or type(model_expiry) is not date
+            or model_expiry.strftime("%Y%m") != month or model_expiry < as_of):
+        raise ExpiryEvidenceConflict("SSE双证据合约月份或实际到期视界无效")
+    _paired_quote_stamp(quotes, as_of=as_of, observed_at=quote_observed_at)
+    if not callable(exchange_session_on_or_after):
+        raise ExpiryMasterUnavailable("SSE双证据缺少正式交易日历")
+    rows = master.get("result") if isinstance(master, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ExpiryMasterUnavailable("SSE双证据缺少前一交易日主表")
+    try:
+        days = {terms_parser.day(row["TIMESAVE"]) for row in rows}
+        if len(days) != 1:
+            raise ExpiryEvidenceConflict("SSE双证据主表混合日期")
+        master_day = next(iter(days))
+        if (master_day >= as_of or exchange_session_on_or_after(master_day) != master_day
+                or exchange_session_on_or_after(master_day + timedelta(days=1)) != as_of):
+            raise ExpiryMasterUnavailable("SSE双证据主表并非前一交易日")
+        if any(row["UNDERLYING_TYPE"] != "EBS"
+               or re.fullmatch(r"[^()]+\(510500\)", str(row["SECURITYNAMEBYID"])) is None
+               for row in rows):
+            raise ExpiryEvidenceConflict("SSE双证据主表标的身份冲突")
+        terms = terms_parser.master_terms(master, as_of=master_day, announced_next_session=as_of)
+        quote_rows = sse_identity.validate_chain_rows(quotes, month[2:])
+    except (ExpiryMasterUnavailable, ExpiryEvidenceConflict):
+        raise
+    except (KeyError, RuntimeError, TypeError, ValueError) as exc:
+        raise ExpiryEvidenceConflict(f"SSE双证据主表或当日完整行情无效：{exc}") from exc
+    fields = ("contract", "last", "chg_rate", "pre_settle", "strike", "security_id")
+    if (not set(fields).issubset(frame.columns) or frame.empty or frame["security_id"].duplicated().any()):
+        raise ExpiryEvidenceConflict("SSE双证据行情缺少完整唯一证券身份")
+    checked = {row[5]: row for row in quote_rows}
+    if set(checked) != set(terms) or set(frame["security_id"]) != set(checked):
+        raise ExpiryEvidenceConflict("SSE双证据主表、当日行情和使用链证券全集不一致")
+    for row in frame.to_dict("records"):
+        term, raw = terms[row["security_id"]], checked[row["security_id"]]
+        if (term.expiry != model_expiry or term.contract[7:11] != month[2:]
+                or row["contract"] != term.contract or raw[0] != term.contract
+                or terms_parser.number(raw[4], positive=True) != term.strike
+                or any(_paired_quote_value(row[field]) != _paired_quote_value(raw[i])
+                       for i, field in enumerate(fields[1:5], 1))):
+            raise ExpiryEvidenceConflict("SSE双证据合约、到期日、行权价或行情字段冲突")
+    result = frame.copy()
+    result["expiry"] = model_expiry
+    result.attrs["expiry_evidence"] = {
+        "revision": REVISION, "source": SSE_PAIRED_PROVIDER,
+        "as_of": as_of.isoformat(), "month": month,
+        "actual_expiry": model_expiry.isoformat(),
+        "date_fields": ["EXPIRE_DATE", "EXERCISE_DATE", "END_DATE"],
+        "master_date": master_day.isoformat(),
+        "master_sha256": terms_parser.payload_hash(master),
+        "quote_sha256": terms_parser.payload_hash(quotes),
+        "quote_observed_at": quote_observed_at.isoformat(),
+        "delivery_date_used_as_expiry": False,
+    }
+    return result
+
 def verify_recorded_chain(frame, stamp, proof, *, as_of, month, observation_clock,
-                          model_expiry=None, next_exchange_session=None):
+                          model_expiry=None, next_exchange_session=None,
+                          exchange_session_on_or_after=None):
     """Recheck raw provider evidence on every post-adoption archive consumption."""
     if (not isinstance(proof, dict) or proof.get("revision") != REVISION
             or proof.get("day") != as_of.isoformat() or proof.get("month") != month
@@ -149,7 +259,7 @@ def verify_recorded_chain(frame, stamp, proof, *, as_of, month, observation_cloc
         raise ExpiryEvidenceConflict("原日到期来源身份/版本/月日不一致")
     provider = proof.get("provider")
     if provider == "SSE":
-        if stamp.get("source") != "上交所行情接口":
+        if stamp.get("source") != "上交所行情接口" or stamp.get("expiry_evidence_source") == SSE_PAIRED_PROVIDER:
             raise ExpiryEvidenceConflict("原日期权链与SSE到期来源不一致")
         try:
             actual = terms_parser.day(proof["payload"]["result"][0]["EXPIRE_DATE"])
@@ -160,6 +270,34 @@ def verify_recorded_chain(frame, stamp, proof, *, as_of, month, observation_cloc
                                   month=month, model_expiry=expected,
                                   observation_clock=observation_clock,
                                   next_exchange_session=next_exchange_session)
+    elif provider == SSE_PAIRED_PROVIDER:
+        try:
+            quote_observed_at = datetime.fromisoformat(proof["quote_observed_at"])
+            master, quotes = proof["payload"], proof["quotes"]
+            actual = terms_parser.day(master["result"][0]["EXPIRE_DATE"])
+            zone = ZoneInfo("Asia/Shanghai")
+            if observation_clock.utcoffset() is None:
+                raise ExpiryEvidenceConflict("原日SSE双证据归档观察缺少时区")
+            observed = observation_clock.astimezone(zone)
+            if observed.date() != as_of or not _paired_intraday_time(observed.time()):
+                raise ExpiryEvidenceConflict("原日SSE双证据仅可用于盘中归档观察")
+            if quote_observed_at > observation_clock:
+                raise ExpiryEvidenceConflict("原日SSE双证据报价接收时刻晚于归档观察")
+            if (stamp.get("source") != "上交所行情接口"
+                    or stamp.get("expiry_evidence_source") != SSE_PAIRED_PROVIDER
+                    or terms_parser.day(stamp.get("date")) != as_of
+                    or stamp.get("time") != _paired_quote_stamp(quotes, as_of=as_of, observed_at=quote_observed_at)):
+                raise ExpiryEvidenceConflict("原日SSE双证据行情来源、日期或时间冲突")
+            expected = model_expiry or actual
+        except (ExpiryEvidenceConflict, ExpiryMasterUnavailable):
+            raise
+        except (KeyError, IndexError, RuntimeError, TypeError, ValueError) as exc:
+            raise ExpiryEvidenceConflict("原日SSE双证据原件或时钟缺失") from exc
+        result = verify_sse_paired_chain(
+            frame, master, quotes, as_of=as_of, month=month, model_expiry=expected,
+            quote_observed_at=quote_observed_at, exchange_session_on_or_after=exchange_session_on_or_after)
+        if stamp.get("identity_master_date") != result.attrs["expiry_evidence"]["master_date"]:
+            raise ExpiryEvidenceConflict("原日SSE双证据主表日期与报告冲突")
     elif provider == "Sina":
         if not str(stamp.get("source", "")).startswith("新浪财经期权详报价"):
             raise ExpiryEvidenceConflict("原日期权链与Sina到期来源不一致")
