@@ -9404,7 +9404,11 @@ class ICIMMainlinesBot:
             )
             msg.write("网格规则：" + (FIX12_GRID_NOTE if v14_policy.fix12_active(_now_beijing().date()) else
                       "2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按入场来源分别在估值退出线或恐慌≥50退出。此前信号保留当日规则。") + "\n\n")
-            msg.write("恐慌口径：盘中及收盘均优先合格当日值；当日未发布时，只沿用正式上一交易日合格值，保留真实数据日。历史补录单列实际生成时间与回放标记。\n\n")
+            disclosure_day = _HISTORICAL_REPLAY_DAY.get() or _now_beijing().date()
+            if disclosure_day >= fear_grid.SAME_DAY_REQUIRED_FROM:
+                msg.write("恐慌口径：网格要求信号日合格旧六项恐慌读数，前值不得代用。缺值时网格及完整总期货目标待确认。历史补录单列实际生成时间与回放标记。\n\n")
+            else:
+                msg.write("恐慌口径：盘中及收盘均优先合格当日值；当日未发布时，只沿用正式上一交易日合格值，保留真实数据日。历史补录单列实际生成时间与回放标记。\n\n")
             per_product_budget = _signal_product_network_budget(len(products))
             for product in products:
                 try:
@@ -9508,7 +9512,10 @@ class ICIMMainlinesBot:
                     else:
                         product_msg.write(
                             "**部分有效：核心、动量和Put按下表单列；"
-                            "恐慌当日值及上一交易日沿用值未核验，网格及完整总期货目标N/A。**\n\n"
+                            + ("同日合格恐慌读数未核验，"
+                               if date.fromisoformat(str(live["market_date"])) >= fear_grid.SAME_DAY_REQUIRED_FROM
+                               else "恐慌当日值及上一交易日沿用值未核验，")
+                            + "网格及完整总期货目标N/A。**\n\n"
                             f"当前总期货：{live['total_units_current']:g}倍；"
                             f"{target_label}：N/A；净变化：N/A。\n\n"
                         )
