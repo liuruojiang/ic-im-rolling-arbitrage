@@ -1009,7 +1009,10 @@ def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str
         except Exception as exc:
             # A transport outage permits an independently valid single source.
             # A successful HTTP response outside size bounds is not an outage.
-            if not isinstance(exc, (TimeoutError, ConnectionError, requests.Timeout, requests.ConnectionError, requests.HTTPError)):
+            transient = isinstance(exc, (TimeoutError, ConnectionError, requests.Timeout, requests.ConnectionError))
+            if isinstance(exc, requests.HTTPError):
+                transient = getattr(exc.response, "status_code", None) in {408, 429, 500, 502, 503, 504}
+            if not transient or isinstance(exc, requests.exceptions.SSLError):
                 invalid_snapshot = True
             errors[name] = f"{type(exc).__name__}: {exc}"
             continue

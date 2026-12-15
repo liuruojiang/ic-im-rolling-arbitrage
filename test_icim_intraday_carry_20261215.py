@@ -82,13 +82,14 @@ def test_consumer_rejects_corrupt_carry(monkeypatch, tamper):
 
 
 @pytest.mark.parametrize("trailer", [
-    "2026-12-15,22,12\\n2026-12-15,21,51\\n",
-    "2026-12-15,22,12\\n2026-12-13,21,51\\n",
-    "2026-12-15,22\\n",
+    "2026-12-15,22,12\n2026-12-15,21,51\n",
+    "2026-12-15,22,12\n2026-12-13,21,51\n",
+    "2026-12-15,22\n",
 ])
 def test_damaged_csv_is_not_nonpublication(monkeypatch, trailer):
     row = observation(monkeypatch, csv_extra=trailer)
-    assert "csv" in row["fear_source_errors"]
+    reason = "日期顺序非法" if trailer.count("\n") == 2 else "行字段不符"
+    assert reason in row["fear_source_errors"]["csv"]
     assert row["fear_greed_index"] is None and not row["fear_fallback_applied"]
     assert feed.publication_view(row)["total_units_target"] is None
 
@@ -105,7 +106,7 @@ def test_prior_page_must_have_been_updated_after_its_close(monkeypatch, stamp, a
 
 def test_valid_today_despite_other_malformed_source(monkeypatch):
     row = observation(monkeypatch, page_day="2026-12-15",
-                      csv_extra="2026-12-15,12,13\\n2026-12-15,25,43\\n")
+                      csv_extra="2026-12-15,12,13\n2026-12-15,25,43\n")
     feed.validate_source_evidence(row)
     assert row["fear_selected_source"] == "page" and row["fear_data_date"] == "2026-12-15"
     assert not row["fear_fallback_applied"]
@@ -128,8 +129,8 @@ def test_bad_single_page_proof_blocks_targets(monkeypatch, bad):
 
 @pytest.mark.parametrize("bad_csv", [
     b"", b"x" * (1024 * 1024 + 1),
-    b"date,fear_greed_index\\n2026-12-14,11\\n",
-    b"date,fear_greed_index,short_term_sentiment\\n2026-12-14,12,\\n",
+    b"date,fear_greed_index\n2026-12-14,11\n",
+    b"date,fear_greed_index,short_term_sentiment\n2026-12-14,12,\n",
 ], ids=["empty", "oversize", "ambiguous", "missing-six"])
 def test_http_success_with_invalid_snapshot_is_not_a_transport_outage(monkeypatch, bad_csv):
     observation(monkeypatch)
@@ -144,3 +145,30 @@ def test_http_success_with_invalid_snapshot_is_not_a_transport_outage(monkeypatc
     row = feed._fetch_score_uncached(date(2026, 12, 15), "intraday")
     assert row["fear_greed_index"] is None and not row["fear_fallback_applied"]
     assert "暂停沿用" in row["fear_source_warning"]
+
+
+@pytest.mark.parametrize("fault,allow", [
+    (403, False), (401, False), (404, False), (503, True),
+    (feed.requests.exceptions.SSLError, False),
+    (feed.requests.exceptions.ChunkedEncodingError, False),
+    (feed.requests.exceptions.ContentDecodingError, False),
+    (feed.requests.Timeout, True),
+])
+def test_carry_only_on_transient_interruption(monkeypatch, fault, allow):
+    observation(monkeypatch)
+    page = FORMAL.replace("2026-12-01", "2026-12-14").replace("2026-12-02", "2026-12-15")
+
+    def response(url, **kwargs):
+        result = feed.requests.Response()
+        result.status_code = 200
+        result._content = page.encode()
+        if url == feed.CSV_URL:
+            if not isinstance(fault, int):
+                raise fault("unavailable")
+            result.status_code = fault
+        return result
+
+    monkeypatch.setattr(feed.requests, "get", response)
+    row = feed._fetch_score_uncached(date(2026, 12, 15), "intraday")
+    assert row["fear_fallback_applied"] is allow
+    assert row["fear_greed_index"] == (37.6 if allow else None)
