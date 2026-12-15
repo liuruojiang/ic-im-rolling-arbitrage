@@ -394,6 +394,15 @@ def _bounded_get(url: str, maximum: int) -> bytes:
     )
     response.raise_for_status()
     data = response.content
+    if url in (CSV_URL, PAGE_URL):
+        # A byte range may end at a perfectly valid, but stale, CSV row.
+        headers = getattr(response, "headers", {})
+        if getattr(response, "status_code", 200) != 200 or "Content-Range" in headers:
+            raise RuntimeError("恐贪来源返回局部或非完整响应")
+        # requests transparently decompresses encoded bodies.
+        if (headers.get("Content-Encoding", "identity").lower() == "identity"
+                and "Content-Length" in headers and int(headers["Content-Length"]) != len(data)):
+            raise RuntimeError("恐贪来源响应长度不一致")
     if not data or len(data) > maximum:
         raise RuntimeError(f"恐贪来源文件大小异常: {url}")
     return data
@@ -799,6 +808,13 @@ def _fetch_jiu_reference_uncached(signal_day: date) -> dict[str, Any]:
     return result
 
 
+def _continuous_session(stamp: datetime, day: date) -> bool:
+    # The exchange calendar is checked independently by previous_exchange_session.
+    return stamp.date() == day and (
+        time(9, 30) <= stamp.time() < time(11, 30) or time(13) <= stamp.time() < time(15)
+    )
+
+
 def validate_source_evidence(signal: dict[str, Any], *, validation_clock: datetime | None = None) -> None:
     """Independent consumer checks; missing page clocks are never fabricated."""
     if not flexible_source(signal):
@@ -846,6 +862,13 @@ def validate_source_evidence(signal: dict[str, Any], *, validation_clock: dateti
     available = signal.get("fear_available_sources")
     if not isinstance(available, list) or len(set(available)) != len(available) or any(x not in {"csv", "page"} for x in available):
         raise RuntimeError("恐贪来源清单无效")
+    if day >= date(2026, 12, 15) and signal.get("close_confirmed") is False:
+        # A single source cannot silently discard contradictory evidence.
+        for source, fields in (
+                ("csv", ("fear_csv_latest_date", "fear_csv_latest_value", "fear_csv_observations", "fear_csv_sha256")),
+                ("page", ("fear_page_updated_at", "fear_page_data_date", "fear_page_value", "fear_page_sha256"))):
+            if source not in available and any(signal.get(field) is not None for field in fields):
+                raise RuntimeError("盘中来源清单与留存的恐慌数据不一致")
     selected = signal.get("fear_selected_source")
     quality = signal.get("fear_cross_validation")
     if len(available) == 2:
@@ -909,12 +932,22 @@ def validate_source_evidence(signal: dict[str, Any], *, validation_clock: dateti
                 or status != (CLOSE_FALLBACK_STATUS if signal.get("close_confirmed") else INTRADAY_FALLBACK_STATUS)
                 or signal.get("fear_fallback_reason") not in {"same_day_not_published", "same_day_not_close_confirmed"}):
             raise RuntimeError("恐贪只允许严格上一实际交易日值")
+        # Cross-source display precision may vary, but the selected input is
+        # copied from one exact observation, including at a grid threshold.
         if intraday_carry and (
-                stamps["fear_fetch_started_at"].date() != day
-                or (generated is not None and (generated.date() != day or generated.time() >= time(15)))
+                signal.get("fear_strategy_metric") != "legacy_six_component_sentiment"
+                or float(value) != float(observed_value)
+                or ("csv" in available and (csv_day != prior or float(observations[prior.isoformat()]) != float(csv_value)))
+                or generated is None or signal.get("mode") != "intraday"
+                or signal.get("signal_generation_timing") != "intraday_hypothetical_if_now_close"
+                or not all(_continuous_session(t, day) for t in
+                           (stamps["fear_fetch_started_at"], retrieved, generated))
+                or ("page" in available and stamps["fear_page_updated_at"] <=
+                    datetime.combine(prior, time(15), tzinfo=BEIJING))
+                or prior.isoformat() not in str(signal.get("fear_source_warning") or "")
+                or "上一交易日" not in str(signal.get("fear_source_warning") or "")
                 or quality not in {"matched", "single_source"}
                 or signal.get("fear_latest_available_date") != prior.isoformat()
-                or ("csv" in available and csv_day != prior)
                 or ("page" in available and signal.get("fear_page_data_date") != prior.isoformat())):
             raise RuntimeError("盘中沿用须在当日收盘前取得一致的上一交易日证据")
         today_observed = ("csv" in available and (day.isoformat() in observations or csv_day == day)) or (
@@ -977,10 +1010,22 @@ def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str
         raise ValueError("unsupported Fear fetch mode")
     sources, errors, reference_sources = {}, {}, {}
     newest_seen = None
+    invalid_snapshot = False
     split_observed = started.date() >= date(2026, 11, 7)
     for name, url, limit in (("csv", CSV_URL, 1024 * 1024), ("page", PAGE_URL, 512 * 1024)):
         try:
             raw = (read or _bounded_get)(url, limit)
+        except Exception as exc:
+            # A transport outage permits an independently valid single source.
+            # A successful HTTP response outside size bounds is not an outage.
+            transient = isinstance(exc, (TimeoutError, ConnectionError, requests.Timeout, requests.ConnectionError))
+            if isinstance(exc, requests.HTTPError):
+                transient = getattr(exc.response, "status_code", None) in {408, 429, 500, 502, 503, 504}
+            if not transient or isinstance(exc, requests.exceptions.SSLError):
+                invalid_snapshot = True
+            errors[name] = f"{type(exc).__name__}: {exc}"
+            continue
+        try:
             received = datetime.now(BEIJING)
             # A request that crosses the source-method cutover must identify
             # each response by when it actually arrived, not its start date.
@@ -1018,9 +1063,15 @@ def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str
             split_observed = split_observed or split
             observed = dict(values=values, updated=updated, composites=composites,
                             sha256=hashlib.sha256(raw).hexdigest())
-            if values: sources[name] = {**observed, "latest": max(values)}
+            if values:
+                sources[name] = {**observed, "latest": max(values)}
+            else:
+                invalid_snapshot = True  # wrong metric identity or corrupt six-component series
             if composites: reference_sources[name] = observed
-        except Exception as exc:  # independent bounded requests; one failure cannot veto the other.
+        except Exception as exc:
+            # Received but inconsistent dates cannot prove non-publication.
+            # A valid T on the other source still takes precedence.
+            invalid_snapshot = True
             errors[name] = f"{type(exc).__name__}: {exc}"
     fetched = datetime.now(BEIJING)
     page, csv_source = sources.get("page"), sources.get("csv")
@@ -1050,13 +1101,20 @@ def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str
     # Preserve the approved pre-close-page T-1 carry when the CSV contains it.
     preclose_page = (mode == "close" and page and page["latest"] == signal_day
                      and page["updated"] <= datetime.combine(signal_day, time(15), tzinfo=BEIJING))
+    carry_candidate = signal_day >= INTRADAY_CARRY_FROM and mode == "intraday" and value is None
+    if carry_candidate and invalid_snapshot:
+        warnings.append("来源日期或结构异常，无法确认当日是否已发布，暂停沿用。")
+    if (carry_candidate and page and page["latest"] < signal_day and
+            page["updated"] <= datetime.combine(page["latest"], time(15), tzinfo=BEIJING)):
+        invalid_snapshot = True
+        warnings.append("网页读数未经该交易日收盘后更新，暂停沿用。")
     if signal_day >= SAME_DAY_REQUIRED_FROM and preclose_page:
         # The page explicitly dates this quote before the close. Preserve
         # the existing close-quality gate while waiting for a new reading.
         value, data_day, selected = None, None, None
     elif (signal_day < SAME_DAY_REQUIRED_FROM and (value is None or preclose_page)) or (
-            signal_day >= INTRADAY_CARRY_FROM and mode == "intraday" and value is None
-            and started.date() == fetched.date() == signal_day and fetched.time() < time(15)
+            carry_candidate and not invalid_snapshot
+            and _continuous_session(started, signal_day) and _continuous_session(fetched, signal_day)
             and quality in {"matched", "single_source"}
             and newest_seen == previous_exchange_session(signal_day)):
         prior = previous_exchange_session(signal_day)
