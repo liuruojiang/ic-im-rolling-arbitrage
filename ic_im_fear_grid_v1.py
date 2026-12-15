@@ -27,6 +27,8 @@ CLOSE_FALLBACK_EFFECTIVE_DATE = date(2026, 10, 14)
 CLOSE_POLICY_REVISION = "ic_im_close_fear_previous_session_20261015_v1"
 CLOSE_FALLBACK_STATUS = "close_previous_session"
 SAME_DAY_REQUIRED_FROM = date(2026, 12, 2)
+# Intraday estimates only. Preserve prior policy epochs and all close gates.
+INTRADAY_CARRY_FROM = date(2026, 12, 15)
 CONFIRMED_PREOPEN = "confirmed_preopen"
 EXPIRED_PREOPEN = "expired_preopen_no_trade"
 ENTRY_MAX = 25.0
@@ -807,7 +809,14 @@ def validate_source_evidence(signal: dict[str, Any], *, validation_clock: dateti
                   "signal_generation_timing": "retrospective_replay"}
     day = date.fromisoformat(str(signal.get("market_date"))[:10])
     stamps = {}
-    if day >= SAME_DAY_REQUIRED_FROM and (
+    intraday_carry = (
+        day >= INTRADAY_CARRY_FROM and signal.get("close_confirmed") is False
+        and signal.get("fear_fallback_applied") is True
+        and signal.get("fear_data_status") == INTRADAY_FALLBACK_STATUS
+        and signal.get("fear_greed_index") is not None
+        and signal.get("fear_fallback_reason") == "same_day_not_published"
+    )
+    if day >= SAME_DAY_REQUIRED_FROM and not intraday_carry and (
         signal.get("fear_fallback_applied") is not False
         or signal.get("fear_data_status") in {INTRADAY_FALLBACK_STATUS, CLOSE_FALLBACK_STATUS}
         or (signal.get("fear_greed_index") is not None and signal.get("fear_data_date") != day.isoformat())
@@ -900,6 +909,14 @@ def validate_source_evidence(signal: dict[str, Any], *, validation_clock: dateti
                 or status != (CLOSE_FALLBACK_STATUS if signal.get("close_confirmed") else INTRADAY_FALLBACK_STATUS)
                 or signal.get("fear_fallback_reason") not in {"same_day_not_published", "same_day_not_close_confirmed"}):
             raise RuntimeError("恐贪只允许严格上一实际交易日值")
+        if intraday_carry and (
+                stamps["fear_fetch_started_at"].date() != day
+                or (generated is not None and (generated.date() != day or generated.time() >= time(15)))
+                or quality not in {"matched", "single_source"}
+                or signal.get("fear_latest_available_date") != prior.isoformat()
+                or ("csv" in available and csv_day != prior)
+                or ("page" in available and signal.get("fear_page_data_date") != prior.isoformat())):
+            raise RuntimeError("盘中沿用须在当日收盘前取得一致的上一交易日证据")
         today_observed = ("csv" in available and (day.isoformat() in observations or csv_day == day)) or (
             "page" in available and signal.get("fear_page_data_date") == day.isoformat())
         if signal.get("fear_fallback_reason") == "same_day_not_published" and today_observed:
@@ -959,6 +976,7 @@ def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str
     if mode not in {"intraday", "close"}:
         raise ValueError("unsupported Fear fetch mode")
     sources, errors, reference_sources = {}, {}, {}
+    newest_seen = None
     split_observed = started.date() >= date(2026, 11, 7)
     for name, url, limit in (("csv", CSV_URL, 1024 * 1024), ("page", PAGE_URL, 512 * 1024)):
         try:
@@ -994,6 +1012,7 @@ def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str
                     if axes[axis + "_error"]: errors[name + "." + axis] = axes[axis + "_error"]
                 if axes["legacy_error"]: errors[name] = axes["legacy_error"]
             now = datetime.now(BEIJING)
+            newest_seen = max(newest_seen or latest_date, latest_date)
             if latest_date > now.date() or (updated is not None and updated > now):
                 raise ValueError("来源日期/发布时间在未来")
             split_observed = split_observed or split
@@ -1035,10 +1054,16 @@ def _fetch_score_uncached(signal_day: date, mode: str, *, read=None) -> dict[str
         # The page explicitly dates this quote before the close. Preserve
         # the existing close-quality gate while waiting for a new reading.
         value, data_day, selected = None, None, None
-    elif signal_day < SAME_DAY_REQUIRED_FROM and (value is None or preclose_page):
+    elif (signal_day < SAME_DAY_REQUIRED_FROM and (value is None or preclose_page)) or (
+            signal_day >= INTRADAY_CARRY_FROM and mode == "intraday" and value is None
+            and started.date() == fetched.date() == signal_day and fetched.time() < time(15)
+            and quality in {"matched", "single_source"}
+            and newest_seen == previous_exchange_session(signal_day)):
         prior = previous_exchange_session(signal_day)
         prior_source = next((name for name in ("csv", "page") if name in sources and prior in sources[name]["values"]), None)
         if prior_source:
+            if signal_day >= INTRADAY_CARRY_FROM:
+                warnings.append(f"当日恐慌读数尚未发布，盘中暂用上一交易日 {prior} 的数据。")
             selected, data_day = prior_source, prior
             value = sources[selected]["values"][prior]
             status = CLOSE_FALLBACK_STATUS if mode == "close" else INTRADAY_FALLBACK_STATUS
