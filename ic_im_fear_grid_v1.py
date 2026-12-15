@@ -394,6 +394,15 @@ def _bounded_get(url: str, maximum: int) -> bytes:
     )
     response.raise_for_status()
     data = response.content
+    if url in (CSV_URL, PAGE_URL):
+        # A byte range may end at a perfectly valid, but stale, CSV row.
+        headers = getattr(response, "headers", {})
+        if getattr(response, "status_code", 200) != 200 or "Content-Range" in headers:
+            raise RuntimeError("恐贪来源返回局部或非完整响应")
+        # requests transparently decompresses encoded bodies.
+        if (headers.get("Content-Encoding", "identity").lower() == "identity"
+                and "Content-Length" in headers and int(headers["Content-Length"]) != len(data)):
+            raise RuntimeError("恐贪来源响应长度不一致")
     if not data or len(data) > maximum:
         raise RuntimeError(f"恐贪来源文件大小异常: {url}")
     return data

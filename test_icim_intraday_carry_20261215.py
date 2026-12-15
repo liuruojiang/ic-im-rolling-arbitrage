@@ -172,3 +172,26 @@ def test_carry_only_on_transient_interruption(monkeypatch, fault, allow):
     row = feed._fetch_score_uncached(date(2026, 12, 15), "intraday")
     assert row["fear_fallback_applied"] is allow
     assert row["fear_greed_index"] == (37.6 if allow else None)
+
+
+@pytest.mark.parametrize("status,headers,allow", [
+    (206, {}, False), (200, {"Content-Range": "bytes 0-65/99"}, False),
+    (200, {"Content-Length": "99"}, False),
+    (200, {"Content-Length": "99", "Content-Encoding": "gzip"}, True),
+])
+def test_valid_prior_prefix_does_not_prove_whole_file(monkeypatch, status, headers, allow):
+    observation(monkeypatch)
+
+    def response(url, **kwargs):
+        if url == feed.PAGE_URL:
+            raise feed.requests.Timeout
+        result = feed.requests.Response()
+        result.status_code = status
+        result.headers.update(headers)
+        result._content = b"date,fear_greed_index,short_term_sentiment\n2026-12-14,19.34,37.60\n"
+        return result
+
+    monkeypatch.setattr(feed.requests, "get", response)
+    row = feed._fetch_score_uncached(date(2026, 12, 15), "intraday")
+    assert row["fear_fallback_applied"] is allow
+    assert row["fear_greed_index"] == (37.6 if allow else None)
