@@ -137,6 +137,14 @@ def validate_realtime_artifact(
         raise RuntimeError(
             f"盘中信号日期不一致：期望 {clock.date()}，实际 {sorted(signal_days)}"
         )
+    if clock.date() >= strategy.fear_grid.INTRADAY_CARRY_FROM:
+        for key in ("fear_greed_index", "fear_data_date", "fear_data_status", "fear_csv_sha256",
+                    "fear_page_sha256", "fear_available_sources", "fear_selected_source",
+                    "fear_cross_validation", "fear_page_updated_at", "fear_page_data_date",
+                    "fear_page_value", "fear_csv_latest_date", "fear_csv_latest_value",
+                    "fear_csv_observations", "fear_fetch_started_at", "fear_retrieved_at"):
+            if observed["IC"].get(key) != observed["IM"].get(key):
+                raise RuntimeError("IC/IM 盘中恐慌数据须使用同一份来源快照")
     for product in PRODUCTS:
         signal = observed[product]
         state_module.validate_delivery_values(signal, product, require_complete=False)
