@@ -565,8 +565,8 @@ def test_ic_monthly_preview_defers_core_three_x_to_monthly_close():
     assert result["v14_profit_pending"] is False
 
 
-def test_im_zero_monthly_target_clears_previous_core_cost_basis():
-    day = date(2026, 12, 18)
+@pytest.mark.parametrize("day", [date(2026, 12, 4), date(2026, 12, 18)])
+def test_im_zero_monthly_target_clears_previous_core_cost_basis_at_execution(day):
     anchor = confirmed_im_seller_anchor()
     anchor.update(v14_core_put_profit3x_eligible=True, v14_core_put_entry_premium=400.)
     close = policy.apply_policy("IM", im_close(anchor, day, option_monthly_reset_due=True,
@@ -574,8 +574,12 @@ def test_im_zero_monthly_target_clears_previous_core_cost_basis():
         v14_short_put_mark_day=day, v14_short_put_mark_contract=anchor["v14_short_put_contract"]),
         anchor, candidate=None)
     assert close["core_put_target_qty_normalized"] == 0.
-    assert close["v14_core_put_entry_premium"] is None
-    assert close["v14_core_put_profit3x_eligible"] is False
+    if day < date(2026, 12, 18):
+        assert close["v14_core_put_entry_premium"] is None
+        assert close["v14_core_put_profit3x_eligible"] is False
+    else:
+        assert close["v14_core_put_entry_premium"] == 400.
+        assert close["v14_core_put_profit3x_eligible"] is True
 
 
 

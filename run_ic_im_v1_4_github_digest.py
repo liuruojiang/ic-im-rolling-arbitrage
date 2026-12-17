@@ -387,7 +387,7 @@ def render_stored_close_report(
                 f"网格动作：`{signal.get('grid_action', 'N/A')}`",
                 f"- v1.4独立生命周期核心Put：{lifecycle_contract_display}；数量：{lifecycle_qty}；兑现状态：{signal.get('v14_profit_reentry_status', 'N/A')}；模型生命周期：{signal.get('v14_lifecycle_evidence_status', 'N/A')}",
                 f"- 普通核心保护Put目标：{ordinary_contract_display}；数量：{ordinary_qty}（普通保护规则，独立于上列生命周期字段）",
-                "- 买Put时点：3倍兑现自2026-09-28起T收盘预选、T+1开盘核价；普通核心/动量Put自2026-09-29起同样执行。月度维护按原定当日收盘，季度期货展期时钟不变。",
+                "- 买Put时点：3倍兑现自2026-09-28起T收盘预选、T+1开盘核价；普通核心/动量Put自2026-09-29起同样执行。2026-12-18 起月度买Put在维护日收盘锁定，下一共同交易日收盘执行。此前按原维护日收盘执行。季度期货展期时钟不变。",
                 *profit_detail,
                 *(
                     [

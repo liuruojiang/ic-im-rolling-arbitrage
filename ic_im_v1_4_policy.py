@@ -899,10 +899,14 @@ def apply_policy(
     monthly_core_exit = (fix12_active(day) and product == "IM" and ordinary_core_target == 0)
     if (close_confirmed and monthly_priority and protection_target_allowed and not pending_ic_settlement
             and (monthly_core_exit or signal.get("v14_core_put_target_entry_premium"))):
-        target["v14_core_put_entry_premium"] = (
-            None if monthly_core_exit else float(signal["v14_core_put_target_entry_premium"])
-        )
-        target["v14_core_put_profit3x_eligible"] = not monthly_core_exit
+        if day < put_execution.MONTHLY_FROM:
+            target["v14_core_put_entry_premium"] = (
+                None if monthly_core_exit else float(signal["v14_core_put_target_entry_premium"])
+            )
+            target["v14_core_put_profit3x_eligible"] = not monthly_core_exit
+        else:
+            target["v14_core_put_entry_premium"] = anchor.get("v14_core_put_entry_premium")
+            target["v14_core_put_profit3x_eligible"] = anchor["v14_core_put_profit3x_eligible"]
         target["v14_profit_pending"] = False
         target["v14_profit_trigger_day"] = None
         target["v14_profit_execution_day"] = None
