@@ -287,3 +287,104 @@ def project_profit_open(product: str, anchor: dict, event: dict, day: date) -> d
         result[key] = None
     result["v14_profit_old_qty"] = result["v14_profit_reentry_qty"] = 0.0
     return result
+
+
+MONTHLY_FROM = date(2026, 12, 18)
+MONTHLY_REVISION = "monthly_put_next_close_20261218_v1"
+
+
+def monthly_holdings(product, anchor):
+    keys = ("verified_put_qty_normalized", "post_put_contract", "v14_core_put_entry_premium",
+            "v14_core_put_profit3x_eligible", "verified_put_monthly_reset_date")
+    if product == "IC":
+        keys += ("post_put_security_id", "post_put_qty", "verified_core_put_qty", "verified_momentum_put_qty",
+                 "verified_core_put_delta", "verified_momentum_put_delta", "verified_total_put_delta",
+                 "verified_core_put_driver", "verified_momentum_put_driver", "v14_core_put_contract",
+                 "v14_core_put_security_id", "v14_core_put_qty")
+    else:
+        keys += ("post_core_put_contract", "post_momentum_put_contract", "post_put_equivalent_units",
+                 "post_core_put_equivalent_units", "post_momentum_put_equivalent_units",
+                 "verified_core_put_qty_normalized", "verified_momentum_put_qty_normalized",
+                 "verified_total_put_qty_normalized", "verified_parent_puts")
+    return {k: deepcopy(anchor[k]) for k in keys if k in anchor}
+
+
+def monthly_legs(product, obj, *, target=False):
+    legs = {}
+    for leg in ("core", "momentum"):
+        if product == "IC":
+            qty = obj[f"put_target_{leg}_qty" if target else f"verified_{leg}_put_qty"]
+            held_core = leg == "core" and (not target or obj.get("v14_settlement_pending"))
+            prefix = "v14_core_put" if held_core else ("put_target" if target else "post_put")
+            contract, sid = obj.get(prefix+"_contract"), obj.get(prefix+"_security_id")
+        else:
+            qty = obj[f"{leg}_put_target_qty_normalized" if target else f"verified_{leg}_put_qty_normalized"]
+            contract, sid = obj.get(f"{leg}_put_target_contract" if target else f"post_{leg}_put_contract"), None
+        if isinstance(qty, bool) or not math.isfinite(float(qty)) or float(qty) < 0:
+            raise RuntimeError("月度Put数量非法")
+        if product == "IC" and not float(qty).is_integer():
+            raise RuntimeError("IC月度Put张数非法")
+        if qty:
+            if product == "IC" and (not re.fullmatch(r"510500P\d{4}M\d{5}", str(contract))
+                                    or not re.fullmatch(r"\d{8}", str(sid))):
+                raise RuntimeError("月度510500 Put合约或证券身份缺失")
+            if product == "IM" and not re.fullmatch(r"MO\d{4}-P-\d+", str(contract)):
+                raise RuntimeError("月度MO Put合约非法")
+        legs[leg] = dict(contract=contract if qty else None, security_id=str(sid) if qty and sid else None, qty=float(qty))
+    return legs
+
+
+def monthly_plan(product, anchor, signal):
+    day, execution = as_day(signal["market_date"]), as_day(signal["next_trade_date"])
+    if (day < MONTHLY_FROM or execution <= day or signal.get("close_confirmed") is not True
+            or signal.get("option_monthly_reset_due") is not True or signal.get("v14_ordinary_put_pending")
+            or signal.get("v14_profit_pending") or anchor.get("monthly_put_pending")):
+        raise RuntimeError("月度Put收盘计划时点或优先级非法")
+    return dict(revision=MONTHLY_REVISION, product=product, decision=day.isoformat(), execution=execution.isoformat(),
+                old=monthly_legs(product, anchor), new=monthly_legs(product, signal, target=True))
+
+
+def monthly_symbols(plan):
+    return sorted({(row["contract"], row["security_id"]) for side in ("old", "new")
+                   for row in plan[side].values() if row["qty"] > 0})
+
+
+def project_monthly(product, anchor, event, day):
+    pending = anchor["monthly_put_pending"]
+    plan = pending["plan"]
+    if (plan["product"] != product or plan["revision"] != MONTHLY_REVISION or plan["execution"] != str(day)
+            or plan["decision"] != str(anchor["last_verified_day"]) or event.get("phase") != "close"
+            or not same_plan(plan, event.get("plan")) or monthly_legs(product, anchor) != plan["old"]):
+        raise RuntimeError("月度Put收盘证据与已锁定计划不符")
+    prices = {}
+    for row in event["prices"]:
+        key = row["contract"], row.get("security_id")
+        value = row["close"]
+        if (key in prices or row["day"] != str(day) or not row.get("source") or isinstance(value, bool)
+                or not math.isfinite(float(value)) or float(value) <= 0):
+            raise RuntimeError("月度Put收盘价格缺失、重复或错日")
+        prices[key] = float(value)
+    if set(prices) != set(monthly_symbols(plan)):
+        raise RuntimeError("月度Put旧新腿报价不完整")
+    result = deepcopy(anchor)
+    result.pop("monthly_put_pending")
+    result.update(deepcopy(pending["positions"]))
+    if monthly_legs(product, result) != plan["new"]:
+        raise RuntimeError("月度Put仓位与锁定数量不符")
+    core = plan["new"]["core"]
+    import ic_im_v1_4_policy as policy
+    if core["qty"] and not policy.core_protection_allowed(product, day, anchor):
+        raise RuntimeError("月度Put与现行保护路线冲突")
+    if (product == "IM" and anchor.get("v14_route_state") == "short_put"
+            and core["qty"] > float(anchor["v14_short_put_qty_normalized"])):
+        raise RuntimeError("月度Put超过已确认卖方上限")
+    if policy.retain_ic_core_pending_settlement(product, day, anchor):
+        if core != plan["old"]["core"]:
+            raise RuntimeError("结算待证时不得替换IC核心保护")
+        result["monthly_put_completed_on"] = str(day)
+        return result
+    result.update(v14_core_put_entry_premium=prices.get((core["contract"],core["security_id"])),
+                  v14_core_put_profit3x_eligible=core["qty"] > 0,
+                  verified_put_monthly_reset_date=plan["decision"],
+                  monthly_put_completed_on=str(day))
+    return result

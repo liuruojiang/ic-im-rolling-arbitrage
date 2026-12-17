@@ -190,3 +190,70 @@ def test_raw_poe_put_table_and_audit_bridge_use_monthly_close_candidate(monkeypa
         assert "行情只形成下一交易日目标" in text
         assert "今日收盘候选" not in text
     assert item==before
+
+
+@pytest.mark.parametrize("product", ["IC", "IM"])
+def test_monthly_close_lock_and_execution_evidence(product):
+    import ic_im_put_execution_v1 as pe
+    d, e = date(2026, 12, 18), date(2026, 12, 21)
+    anchor = dict(last_verified_day=d, v14_core_put_entry_premium=1.)
+    s = dict(product=product, market_date=d, next_trade_date=e, option_monthly_reset_due=True,
+             option_monthly_reset_execution_date=d, put_monthly_reset_execution_date=d, close_confirmed=False)
+    if product == "IC":
+        anchor.update(verified_core_put_qty=15, verified_momentum_put_qty=0,
+                      v14_core_put_contract="510500P2703M05750", v14_core_put_security_id="10012634")
+        s.update(put_target_core_qty=14, put_target_momentum_qty=1, put_target_security_id="10012635",
+                 put_target_contract="510500P2703M06000", v14_core_put_contract=anchor["v14_core_put_contract"])
+        pos = dict(verified_core_put_qty=14, verified_momentum_put_qty=1,
+                   v14_core_put_contract=s["put_target_contract"], v14_core_put_security_id="10012635",
+                   post_put_contract=s["put_target_contract"], post_put_security_id="10012635")
+    else:
+        anchor.update(verified_core_put_qty_normalized=1.5, verified_momentum_put_qty_normalized=0,
+                      post_core_put_contract="MO2703-P-5600")
+        s.update(core_put_target_qty_normalized=1., momentum_put_target_qty_normalized=.5,
+                 core_put_target_contract="MO2703-P-5700", momentum_put_target_contract="MO2703-P-5500")
+        pos = dict(verified_core_put_qty_normalized=1., verified_momentum_put_qty_normalized=.5,
+                   post_core_put_contract=s["core_put_target_contract"],
+                   post_momentum_put_contract=s["momentum_put_target_contract"])
+    with pytest.raises(RuntimeError):
+        pe.monthly_plan(product, anchor, s)
+    s["monthly_put_reference"] = pe.monthly_legs(product, s, target=True)
+    text = notice.reminder(product, s)
+    assert "未锁定" in text and "2026-12-21 收盘执行" in text and "当天收盘完成" not in text
+    for leg in s.pop("monthly_put_reference").values():
+        assert leg["contract"] in text
+    s["close_confirmed"] = True
+    plan = s["monthly_put_plan"] = pe.monthly_plan(product, anchor, s)
+    assert "已锁定" in notice.reminder(product, s)
+    anchor["monthly_put_pending"] = dict(plan=plan, positions=pos)
+    assert "执行前保留原仓" in notice.reminder(product, dict(market_date=e, monthly_put_locked=plan))
+    event = dict(plan=plan, phase="close", prices=[
+        dict(day=str(e), contract=c, security_id=i, source="fixture", close=3.5) for c, i in pe.monthly_symbols(plan)])
+    with pytest.raises(RuntimeError):
+        strategy._v14_monthly_close_event(product, plan, e, datetime(2026, 12, 21, 14, 15), {})
+    for bad in [dict(event, phase="open"), dict(event, prices=event["prices"][:-1]),
+                dict(event, prices=event["prices"]*2), dict(event, plan=dict(plan, execution=str(d)))]:
+        with pytest.raises(RuntimeError):
+            pe.project_monthly(product, anchor, bad, e)
+    for patch in (dict(close=0.), dict(day=str(d)), dict(source=""), dict(contract="wrong")):
+        bad = deepcopy(event)
+        bad["prices"][0].update(patch)
+        with pytest.raises(RuntimeError):
+            pe.project_monthly(product, anchor, bad, e)
+    if product == "IM":
+        with pytest.raises(RuntimeError, match="上限"):
+            pe.project_monthly(product, dict(anchor, v14_route_state="short_put", v14_short_put_qty_normalized=.5), event, e)
+    result = pe.project_monthly(product, anchor, event, e)
+    assert result["v14_core_put_entry_premium"] == 3.5 and anchor["v14_core_put_entry_premium"] == 1.
+    assert pe.monthly_legs(product, result) == plan["new"] and "monthly_put_pending" not in result
+    assert "模型换仓" in notice.reminder(product, dict(market_date=e, close_confirmed=True, monthly_put_close_event=event))
+
+    empty = deepcopy(anchor)
+    for leg in ("core", "momentum"):
+        empty["monthly_put_pending"]["plan"]["new"][leg] = dict(contract=None, security_id=None, qty=0.)
+        position = empty["monthly_put_pending"]["positions"]
+        position["verified_" + leg + ("_put_qty" if product == "IC" else "_put_qty_normalized")] = 0
+    empty_event = dict(event, plan=empty["monthly_put_pending"]["plan"], prices=[
+        row for row in event["prices"] if row["contract"] == plan["old"]["core"]["contract"]])
+    flat = pe.project_monthly(product, empty, empty_event, e)
+    assert flat["v14_core_put_entry_premium"] is None and not flat["v14_core_put_profit3x_eligible"]
