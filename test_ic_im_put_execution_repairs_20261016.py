@@ -259,3 +259,66 @@ def test_short_open_cost_survives_real_hash_ledger_restart(tmp_path,monkeypatch,
     assert final['digest']==result['digest']
     assert final['products'][product]['v14_short_put_entry_premium']==120.
     assert final['products'][product]['v14_short_put_cost_basis']=='confirmed_dated_open'
+
+
+def test_monthly_ic_delayed_last_needs_same_security_dated_close(monkeypatch):
+    from datetime import datetime
+    import pandas as pd
+    day = date(2026, 12, 21)
+    clock = datetime(2026, 12, 21, 20, tzinfo=bot.BEIJING)
+    code, sid = "510500P2703M05750", "10012634"
+    leg = dict(contract=code, security_id=sid, qty=1)
+    plan = dict(execution=str(day), old=dict(core=leg), new=dict(core=leg))
+    raw = dict(**leg, last=.1, strike=5.75, source_stamp=clock.replace(hour=14, minute=56))
+    stamp = dict(date=str(day), time="150000", source="新浪财经期权详报价（上交所回退）")
+    monkeypatch.setattr(bot, "_fetch_510500_chain_for_day", lambda *a: (pd.DataFrame([raw]), stamp))
+    closes = pd.Series([.11], index=[pd.Timestamp(day)])
+    def dated(security_id, required_day):
+        assert security_id == sid and required_day == day
+        return closes
+    monkeypatch.setattr(bot, "fetch_option_closes", dated)
+    def event():
+        return bot._v14_monthly_close_event("IC", plan, day, clock, {})
+    with pytest.raises(RuntimeError):
+        event()
+    closes.attrs["source"] = "Sina"
+    assert event()["prices"][0]["close"] == .11
+    closes.index = [pd.Timestamp("2026-12-18")]
+    with pytest.raises(RuntimeError):
+        event()
+    raw.update(source_stamp=clock.replace(hour=15, minute=0))
+    assert event()["prices"][0]["close"] == .1
+    for bad in (dict(last=True), dict(volume=0), dict(security_id="10012635")):
+        with monkeypatch.context() as patch:
+            patch.setattr(bot, "_fetch_510500_chain_for_day", lambda *a: (pd.DataFrame([{**raw, **bad}]), stamp))
+            with pytest.raises(RuntimeError):
+                event()
+
+
+@pytest.mark.parametrize("source", ["中金所官方", "中金所官方日行情", "东方财富"])
+def test_monthly_im_quote_requires_traded_unmodified_close(monkeypatch, source):
+    from datetime import datetime
+    import pandas as pd
+    day = date(2026, 12, 21)
+    clock = datetime(2026, 12, 21, 20, tzinfo=bot.BEIJING)
+    leg = dict(contract="MO2703-P-5600", security_id=None, qty=1)
+    plan = dict(execution=str(day), old=dict(core=leg), new=dict(core=leg))
+    daily = source == "中金所官方日行情"
+    row = dict(instrument=leg["contract"], lastprice=412., source_date=day, source=source,
+               volume=1, pricing_basis="official_close" if daily else "source_last_quote")
+    row["raw_close" if daily else "raw_lastprice"] = 412.
+    checks = []
+    monkeypatch.setattr(bot, "verify_sina_option_quote", lambda *args: checks.append(args))
+    def event(update, hour=15):
+        chain = pd.DataFrame([{**row, **update}])
+        chain.attrs.update(source_date=day, source=source, source_snapshot_at=clock.replace(hour=hour).isoformat())
+        return bot._v14_monthly_close_event("IM", plan, day, clock, {"MO": chain})
+    assert event({})["prices"][0]["close"] == 412.
+    assert bool(checks) == (source == "东方财富")
+    for bad in (dict(volume=0), dict(source_date=T), dict(pricing_basis="settlement"),
+                dict(pricing_basis="live_bid_ask_mid_estimate_zero_volume"), dict(lastprice=413.)):
+        with pytest.raises(RuntimeError):
+            event(bad)
+    if not daily:
+        with pytest.raises(RuntimeError):
+            event({}, 14)

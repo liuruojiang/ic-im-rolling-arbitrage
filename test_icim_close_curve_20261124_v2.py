@@ -112,9 +112,29 @@ def test_old_and_intraday_reports_keep_previous_monthly_anchor():
     assert len(q.format_spreads(signal)) == 3 and "IC2612" in q.format_spreads(signal)[0]
 
 
+def expiry_attachment_signals():
+    """The December expiry report must carry a confirmed plan even when flat."""
+    import ic_im_put_execution_v1 as pe
+    day = date(2026, 12, 18)
+    result = {}
+    for product in ("IC", "IM"):
+        signal = sample(product, day)[0]
+        signal.update(option_monthly_reset_due=True, option_monthly_reset_execution_date=day,
+                      put_monthly_reset_execution_date=day, next_trade_date=date(2026, 12, 21),
+                      monthly_put_revision=pe.MONTHLY_REVISION)
+        held = {}
+        for leg in ("core", "momentum"):
+            signal[f"put_target_{leg}_qty" if product == "IC" else f"{leg}_put_target_qty_normalized"] = 0
+            signal[f"put_current_{leg}_qty" if product == "IC" else f"{leg}_put_current_qty_normalized"] = 0
+            held[f"verified_{leg}_put_qty" + ("_normalized" if product == "IM" else "")] = 0
+        signal["monthly_put_plan"] = pe.monthly_plan(product, held, signal)
+        result[product] = signal
+    return result
+
+
 def test_actual_attachment_path_has_exact_seven_items_and_scope_note_per_product():
     import run_ic_im_v1_4_github_digest as digest
-    signals = {p: sample(p, date(2026, 12, 18))[0] for p in ("IC", "IM")}
+    signals = expiry_attachment_signals()
     report = digest.render_stored_close_report({"verified_day": "2026-12-18", "sequence": 1,
                                                 "digest": "d"*64, "signals": signals})
     for product, signal in signals.items():

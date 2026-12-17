@@ -257,6 +257,10 @@ def render_stored_close_report(
         ])
     for product in PRODUCTS:
         raw_signal = signals[product]
+        if signal_day >= option_maintenance_notice.MONTHLY_FROM:
+            if _signal_day(raw_signal) != signal_day or raw_signal.get("close_confirmed") is not True:
+                raise ValueError("月度Put收盘报告与信号日不符")
+            option_maintenance_notice.validate_monthly(product, raw_signal, strategy._option_maintenance_session)
         signal = (strategy.fear_grid.publication_view(raw_signal)
                   if strategy.fear_grid.flexible_source(raw_signal) else raw_signal)
         opening_events = signal.get("v14_opening_events", [])
@@ -340,6 +344,9 @@ def render_stored_close_report(
         )
         lifecycle_contract = signal.get("v14_core_put_contract")
         lifecycle_qty = signal.get("v14_core_put_qty", "N/A")
+        if signal.get("monthly_put_plan"):
+            old_core = signal["monthly_put_plan"]["old"]["core"]
+            lifecycle_contract, lifecycle_qty = old_core["contract"], old_core["qty"]
         lifecycle_contract_display = _put_contract_display(
             lifecycle_contract,
             lifecycle_qty,

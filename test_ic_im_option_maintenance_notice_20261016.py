@@ -257,3 +257,101 @@ def test_monthly_close_lock_and_execution_evidence(product):
         row for row in event["prices"] if row["contract"] == plan["old"]["core"]["contract"]])
     flat = pe.project_monthly(product, empty, empty_event, e)
     assert flat["v14_core_put_entry_premium"] is None and not flat["v14_core_put_profit3x_eligible"]
+
+
+@pytest.mark.parametrize("product", ["IC", "IM"])
+def test_only_roll_session_has_reference_including_holiday(product, monkeypatch):
+    import ic_im_put_execution_v1 as pe
+    from datetime import timedelta
+    # Calendar-only probes, with the release boundary advanced for the June holiday.
+    monkeypatch.setattr(pe, "MONTHLY_FROM", date(2026, 6, 1))
+    monkeypatch.setattr(notice, "MONTHLY_FROM", pe.MONTHLY_FROM)
+    session = strategy._option_maintenance_session
+    for month, expected, execution in ((6, 22, 23), (12, 18, 21)):
+        node = strategy._third_friday(2026, month)
+        assert node == date(2026, month, expected)
+        hits = []
+        for n in range(1, 29):
+            day = date(2026, month, n)
+            if not session(day):
+                continue
+            following = strategy._roll_forward_exchange_day(day + timedelta(days=1), require_official=True)
+            due, preview = strategy._v14_monthly_option_calendar(product, day, node, False)
+            item = dict(market_date=day, next_trade_date=following, close_confirmed=False,
+                        option_monthly_reset_execution_date=node, put_monthly_reset_execution_date=node,
+                        option_monthly_reset_due=due)
+            if due:
+                assert following == date(2026, month, execution)
+                qty = {"put_target_core_qty": 0, "put_target_momentum_qty": 0} if product == "IC" else {
+                    "core_put_target_qty_normalized": 0, "momentum_put_target_qty_normalized": 0}
+                item.update(qty)
+                item["monthly_put_reference"] = pe.monthly_legs(product, item, target=True)
+                item["monthly_put_revision"] = pe.MONTHLY_REVISION
+            if day != date(2026, month, execution):
+                notice.validate_monthly(product, item, session)
+            else:
+                with pytest.raises(ValueError):
+                    notice.validate_monthly(product, item, session)
+            if "盘中参考换仓合约" in notice.reminder(product, item, is_session=session):
+                hits.append(day)
+            assert not preview
+        assert hits == [node]
+
+
+@pytest.mark.parametrize("product", ["IC", "IM"])
+def test_native_monthly_execution_day_is_separate_from_following_signal(product, monkeypatch):
+    import ic_im_put_execution_v1 as pe
+    day = date(2026, 12, 21)
+    item = json.loads((Path(__file__).parent / "tests/fixtures/icim_fear_unpublished_20261014.json").read_text(
+        encoding="utf-8"))["signals"][product]
+    code, sid = ("510500P2703M05250", "10000555") if product == "IC" else ("MO2703-P-5200", None)
+    empty = dict(contract=None, security_id=None, qty=0.)
+    legs = dict(core=dict(contract=code, security_id=sid, qty=1.), momentum=empty)
+    if product == "IC":
+        old_core = dict(contract="510500P2703M05750", security_id="10012634", qty=10.)
+        item.update(v14_core_put_current_contract=old_core["contract"], put_current_contract=old_core["contract"])
+    else:
+        old_core = dict(contract="MO2703-P-5600", security_id=None, qty=1.5)
+        item["core_put_current_contract"] = old_core["contract"]
+    item.update(market_date=day, next_trade_date=date(2026,12,22), close_confirmed=False,
+                option_monthly_reset_due=False, option_monthly_reset_preview=False, put_monthly_reset_preview=False,
+                option_monthly_reset_execution_date=None, put_monthly_reset_execution_date=None,
+                monthly_put_locked=dict(revision=pe.MONTHLY_REVISION, product=product, decision="2026-12-18",
+                                        execution=str(day), old=dict(core=old_core, momentum=empty), new=legs))
+    chunks = []
+    class Capture:
+        @contextmanager
+        def start_message(self):
+            class Message:
+                def write(self, value):
+                    chunks.append(str(value))
+            yield Message()
+    monkeypatch.setattr(strategy, "poe", Capture())
+    monkeypatch.setattr(strategy, "_now_beijing", lambda: datetime(2026,12,21,14,15,tzinfo=strategy.BEIJING))
+    monkeypatch.setattr(strategy, "build_live_signal_with_transport_retry", lambda *args: deepcopy(item))
+    monkeypatch.setattr(strategy, "_SIGNAL_OBSERVER", None)
+    strategy.ICIMMainlinesBot()._handle_signal((product,), "intraday")
+    text = "".join(chunks)
+    assert code in text and "今日收盘按已锁定计划执行" in text and "仅为下一日预估" in text
+    assert "盘尾复核" not in text and "未锁定" not in text
+
+
+@pytest.mark.parametrize("attack", ["bool", "stale", "duplicate", "no_print", "estimated", "ok"])
+def test_seller_cap_open_checks_row_before_converting(attack):
+    import pandas as pd
+    day = date(2026, 12, 21)
+    code = "MO2703-P-5600"
+    plan = dict(execution_day=day, monthly_cap_open_qty=1.5,
+                required_quotes=[dict(contract=code, kind="option", security_id=None)])
+    row = dict(instrument=code, openprice=True if attack == "bool" else 100.,
+               source_date=date(2026, 12, 18) if attack == "stale" else day)
+    row.update(volume=0 if attack == "no_print" else 1,
+               pricing_basis="live_bid_ask_mid_estimate_zero_volume" if attack == "estimated" else "source_last_quote")
+    frame = pd.DataFrame([row, row] if attack == "duplicate" else [row])
+    frame.attrs.update(source="fixture", source_date=day)
+    args = ("IM", plan, day, datetime(2026, 12, 21, 14, 15, tzinfo=strategy.BEIJING), {"MO": frame})
+    if attack == "ok":
+        assert strategy._v14_committed_open_prices(*args)[0]["openprice"] == 100.
+    else:
+        with pytest.raises(RuntimeError, match="同步限额"):
+            strategy._v14_committed_open_prices(*args)

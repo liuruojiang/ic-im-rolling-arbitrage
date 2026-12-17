@@ -10,7 +10,7 @@ import requests
 import ic_im_quarter_roll_v1_3 as q
 import poe_ic_im_mainline_v1_4_bot as bot
 import run_ic_im_v1_4_github_digest as digest
-from test_icim_close_curve_20261124_v2 import sample
+from test_icim_close_curve_20261124_v2 import expiry_attachment_signals, sample
 
 
 CLOCK = datetime(2026, 12, 18, 20, tzinfo=bot.BEIJING)
@@ -151,7 +151,7 @@ def test_no_acquired_observation_or_internal_failure_never_masks_original(monkey
 
 
 def test_new_attachment_explains_compatibility_fields_without_rewriting_signal():
-    signals = {p: sample(p, date(2026, 12, 18))[0] for p in ("IC", "IM")}
+    signals = expiry_attachment_signals()
     original = deepcopy(signals)
     report = digest.render_stored_close_report({"verified_day": "2026-12-18", "sequence": 1,
                                                 "digest": "d"*64, "signals": signals})

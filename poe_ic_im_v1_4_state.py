@@ -75,6 +75,73 @@ def _decode_anchor(anchor: dict[str, Any]) -> dict[str, Any]:
     return decoded
 
 
+def _validate_monthly_positions(product, anchor, signal, positions):
+    """Reconstruct the entire deferred patch from the decision, never trust an arbitrary update."""
+    if product == "IC":
+        total = signal["put_target_total_qty"]
+        expected = dict(
+            post_put_contract=signal.get("put_target_contract") or anchor.get("post_put_contract"),
+            post_put_security_id=signal.get("put_target_security_id") or anchor.get("post_put_security_id"),
+            post_put_qty=total, verified_put_qty_normalized=total,
+            verified_core_put_qty=signal["put_target_core_qty"],
+            verified_momentum_put_qty=signal["put_target_momentum_qty"],
+            verified_core_put_delta=signal["core_put_target_delta"],
+            verified_momentum_put_delta=signal["momentum_put_target_delta"],
+            verified_total_put_delta=signal["total_put_target_delta"],
+            verified_core_put_driver=signal["core_put_driver"],
+            verified_momentum_put_driver=signal["momentum_put_driver"],
+            v14_core_put_contract=signal["v14_core_put_contract"],
+            v14_core_put_security_id=signal["v14_core_put_security_id"],
+            v14_core_put_qty=signal["v14_core_put_qty"])
+        for field in ("post_put_contract", "post_put_security_id"):
+            if field not in anchor and expected[field] is None:
+                del expected[field]
+    else:
+        core, momentum = signal["core_put_target_qty_normalized"], signal["momentum_put_target_qty_normalized"]
+        total = signal["total_put_target_qty_normalized"]
+        expected = dict(
+            post_put_contract=signal.get("core_put_target_contract"),
+            post_core_put_contract=signal.get("core_put_target_contract"),
+            post_momentum_put_contract=signal.get("momentum_put_target_contract"),
+            post_put_equivalent_units=.5 * total, post_core_put_equivalent_units=.5 * core,
+            post_momentum_put_equivalent_units=.5 * momentum, verified_put_qty_normalized=total,
+            verified_core_put_qty_normalized=core, verified_momentum_put_qty_normalized=momentum,
+            verified_total_put_qty_normalized=total, verified_parent_puts=signal["v13_parent_puts_per_full_core"])
+    if (positions != expected or any(isinstance(v, bool) for v in positions.values())):
+        raise RuntimeError("月度Put冻结仓位与选约日独立信号不符")
+
+
+def _validate_monthly_successor(previous, current):
+    """Recheck only the monthly transition on journal restore, without live feeds."""
+    day = _as_day(current["verified_day"], "月度Put执行日")
+    for product in PRODUCTS:
+        before = _decode_anchor(previous["products"][product])
+        after = current["products"][product]
+        signal = current.get("signals", {}).get(product, {})
+        pending = before.get("monthly_put_pending")
+        event = signal.get("monthly_put_close_event")
+        if pending is None:
+            if event is not None or after.get("monthly_put_completed_on") == str(day):
+                raise RuntimeError("月度Put收盘记录缺少前一交易日锁定计划")
+            continue
+        if (not isinstance(event, dict) or signal.get("close_confirmed") is not True
+                or str(signal.get("market_date")) != str(day)
+                or after.get("monthly_put_completed_on") != str(day)
+                or after.get("monthly_put_pending")):
+            raise RuntimeError("月度Put收盘结果与上次锁定记录不衔接")
+        short = before.get("v14_short_put_open_pending") or {}
+        if "monthly_cap_open_qty" in short:
+            events = [row for row in signal.get("v14_opening_events", []) if row["kind"] == "short_put"]
+            if len(events) != 1 or events[0]["status"] != "confirmed_open_research_price":
+                raise RuntimeError("月度Put开盘限额证据丢失")
+            before = put_execution.project_short_open(product, before, events[0], day)
+        projected = put_execution.project_monthly(product, before, event, day)
+        if (put_execution.monthly_legs(product, after) != pending["plan"]["new"]
+                or any(after.get(k) != projected.get(k) for k in
+                       ("v14_core_put_entry_premium", "v14_core_put_profit3x_eligible"))):
+            raise RuntimeError("月度Put账本持仓或入场成本与执行证据不符")
+
+
 def _validate_record(record: dict[str, Any]) -> None:
     if int(record.get("schema_version", -1)) != SCHEMA_VERSION:
         raise RuntimeError("Poe账本schema_version不受支持")
@@ -120,7 +187,17 @@ def _validate_record(record: dict[str, Any]) -> None:
             raise RuntimeError("月度Put锁定记录不可丢失")
         if frozen is not None:
             plan = frozen["plan"]
-            if (day < put_execution.MONTHLY_FROM or day != strategy._third_friday(day.year, day.month)
+            decision_signal = signals[product]
+            _validate_monthly_positions(product, anchor, decision_signal, frozen["positions"])
+            if (set(frozen) != {"plan", "positions"} or plan.get("revision") != put_execution.MONTHLY_REVISION
+                    or str(decision_signal.get("market_date")) != str(day)
+                    or decision_signal.get("close_confirmed") is not True
+                    or decision_signal.get("option_monthly_reset_due") is not True
+                    or any(decision_signal.get(k) != anchor.get(k)
+                           for k in ("v14_core_put_entry_premium", "v14_core_put_profit3x_eligible"))
+                    or anchor.get("v14_ordinary_put_pending") or anchor.get("v14_profit_pending")
+                    or str(decision_signal["next_trade_date"]) != plan["execution"]
+                    or day < put_execution.MONTHLY_FROM or day != strategy._third_friday(day.year, day.month)
                     or plan["decision"] != str(day) or plan["product"] != product
                     or plan["execution"] != str(strategy._roll_forward_exchange_day(day + timedelta(days=1), require_official=True))
                     or plan["old"] != put_execution.monthly_legs(product, anchor)
@@ -206,8 +283,20 @@ def _validate_record(record: dict[str, Any]) -> None:
     im_route_state = str(im.get("v14_route_state", "future"))
     if v14_policy.fix12_active(im.get("last_verified_day")):
         pending_core = (im.get("v14_ordinary_put_pending") or {}).get("legs", {}).get("core")
-        expected = (float(pending_core["old_qty"]) if pending_core
-                    else v14_policy.im_core_protection_target(im["last_verified_day"], parent_puts, im))
+        monthly = im.get("monthly_put_pending")
+        if monthly:
+            # Seller route changes at D close; the old long Put stays until E.
+            expected = float(signals["IM"]["core_put_current_qty_normalized"])
+            if (monthly["plan"]["new"]["core"]["qty"] != v14_policy.im_core_protection_target(
+                    im["last_verified_day"], monthly["positions"]["verified_parent_puts"], im)):
+                raise RuntimeError("IM月度Put锁定量与卖方/恢复路线不符")
+            if im_route_state == "short_put" and core_put > im["v14_short_put_qty_normalized"]:
+                short = im.get("v14_short_put_open_pending") or {}
+                if short.get("monthly_cap_open_qty") != im["v14_short_put_qty_normalized"]:
+                    raise RuntimeError("IM月度Put缺少卖方开盘同步限额")
+        else:
+            expected = (float(pending_core["old_qty"]) if pending_core
+                        else v14_policy.im_core_protection_target(im["last_verified_day"], parent_puts, im))
         if not math.isclose(core_put, expected, abs_tol=1e-12):
             raise RuntimeError("IM核心Put账本数量不符合现持/待执行规则")
         if im_route_state != "future" and float(im.get("verified_call_contracts_normalized", 0.0)) != 0.0:
@@ -1043,8 +1132,8 @@ def validate_short_cost_transition(product: str, projected: dict[str, Any],
             {**signal, "v14_short_put_entry_premium": pending["signal_premium"]},
             pending["action"],
         )
-        for field in ("core_eod_contract", "required_quotes"):
-            if not put_execution.same_plan(pending.get(field), expected[field]):
+        for field in ("core_eod_contract", "required_quotes", "monthly_cap_open_qty"):
+            if not put_execution.same_plan(pending.get(field), expected.get(field)):
                 raise RuntimeError(f"{product} 卖Put开盘计划未绑定当日已确认收盘期货及同步退出腿")
         return
     if signal.get("v14_route_state") == "short_put":
@@ -1181,19 +1270,38 @@ def derive_next_anchors(
         decision = (signal_day >= put_execution.MONTHLY_FROM
                     and signal_day == strategy._third_friday(signal_day.year, signal_day.month))
         event = signal.get("monthly_put_close_event")
+        if product == "IM" and (decision or event is not None) and (
+                signal.get("v14_core_put_qty") != 0 or signal.get("v14_core_put_contract")
+                or signal.get("v14_core_put_security_id")):
+            raise RuntimeError("IM月度Put不得混入IC独立保护仓位")
         if result[product].get("monthly_put_pending"):
             if not isinstance(event, dict):
                 raise RuntimeError("缺少月度Put指定日收盘核验")
             result[product] = put_execution.project_monthly(product, result[product], event, signal_day)
+            if product == "IC":
+                for leg, row in event["plan"]["new"].items():
+                    contract_key = "v14_core_put_current_contract" if leg == "core" else "put_current_contract"
+                    if (signal.get(f"put_current_{leg}_qty") != row["qty"] or
+                            (row["qty"] and signal.get(contract_key) != row["contract"])):
+                        raise RuntimeError("IC月度Put执行日现仓与锁定计划不一致")
+            if (event["plan"]["new"]["core"]["qty"]
+                    and not v14_policy.retain_ic_core_pending_settlement(product, signal_day, result[product])
+                    and (_option_number(signal.get("v14_core_put_mark"), "月度Put执行日核心估价")
+                         != result[product]["v14_core_put_entry_premium"] or signal.get("v14_profit_pending"))):
+                raise RuntimeError("月度Put执行日估价与成本不一致或重复触发3倍兑现")
             if (event["plan"]["new"]["core"]["qty"] and
                     float(signal.get("put_target_core_qty" if product == "IC" else "core_put_target_qty_normalized") or 0) > 0
-                    and signal.get("v14_core_put_entry_premium") != result[product].get("v14_core_put_entry_premium")):
+                    and any(signal.get(key) != result[product].get(key)
+                            for key in ("v14_core_put_entry_premium", "v14_core_put_profit3x_eligible"))):
                 raise RuntimeError("月度Put成本与执行日收盘证据不一致")
         elif event is not None:
             raise RuntimeError("月度Put收盘事件缺少前日锁定计划")
         anchor = result[product]
         if decision:
             monthly_expected = put_execution.monthly_plan(product, anchor, signal)
+            if any(signal.get(k) != anchor.get(k)
+                   for k in ("v14_core_put_entry_premium", "v14_core_put_profit3x_eligible")):
+                raise RuntimeError("月度Put选约日不得重置核心成本与资格")
             if not put_execution.same_plan(signal.get("monthly_put_plan"), monthly_expected):
                 raise RuntimeError("月度Put计划与收盘选约不一致")
         elif signal.get("monthly_put_plan") or (
@@ -1557,6 +1665,7 @@ def derive_next_anchors(
             for key in ("v14_core_put_entry_premium", "v14_core_put_profit3x_eligible",
                         "verified_put_monthly_reset_date"):
                 positions.pop(key, None)
+            _validate_monthly_positions(product, anchor, signal, positions)
             anchor["monthly_put_pending"] = dict(plan=monthly_expected, positions=positions)
         v14_policy.validate_extension(product, anchor)
     # No successor anchors escape until both legs have passed all original
@@ -1735,6 +1844,7 @@ class StateStore:
         _validate_record(record)
         previous_digest: str | None = None
         previous_day: date | None = None
+        previous_item = None
         for sequence in range(int(record["sequence"]) + 1):
             item = self._load_sequence_record(sequence)
             if item.get("previous_digest") != previous_digest:
@@ -1743,6 +1853,9 @@ class StateStore:
             item_day = _as_day(item["verified_day"], "账本verified_day")
             if previous_day is not None and item_day != strategy._roll_forward_exchange_day(previous_day + timedelta(days=1)):
                 raise RuntimeError(f"Poe账本序号 {sequence} 未逐交易日推进")
+            if previous_item is not None and item_day >= put_execution.MONTHLY_FROM:
+                _validate_monthly_successor(previous_item, item)
+            previous_item = item
             previous_day = item_day
         if previous_digest != record["digest"]:
             raise RuntimeError("latest.json未指向审计日志链的最新序号")

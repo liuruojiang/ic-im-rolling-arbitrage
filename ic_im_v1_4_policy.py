@@ -270,9 +270,11 @@ def validate_extension(product: str, state: dict[str, Any]) -> None:
             raise RuntimeError("Short-Put opening plan differs from the known close future")
         expected = put_execution.short_plan(product,
             dict(market_date=short_open["signal_day"], next_trade_date=short_open["execution_day"],
+                 option_monthly_reset_due="monthly_cap_open_qty" in short_open,
                  core_eod_contract=known_close_core or short_open.get("core_eod_contract")),
             previous, {**state, "v14_short_put_entry_premium": reference_price}, short_open["action"])
-        if not put_execution.same_plan(expected["required_quotes"], short_open["required_quotes"]):
+        if (not put_execution.same_plan(expected["required_quotes"], short_open["required_quotes"])
+                or expected.get("monthly_cap_open_qty") != short_open.get("monthly_cap_open_qty")):
             raise RuntimeError("Short-Put pending plan omitted or changed a synchronized opening leg")
     if bool(state.get("v14_roll_pending")):
         if route != "short_put" or not state.get("v14_roll_trigger_day"):
@@ -904,9 +906,6 @@ def apply_policy(
                 None if monthly_core_exit else float(signal["v14_core_put_target_entry_premium"])
             )
             target["v14_core_put_profit3x_eligible"] = not monthly_core_exit
-        else:
-            target["v14_core_put_entry_premium"] = anchor.get("v14_core_put_entry_premium")
-            target["v14_core_put_profit3x_eligible"] = anchor["v14_core_put_profit3x_eligible"]
         target["v14_profit_pending"] = False
         target["v14_profit_trigger_day"] = None
         target["v14_profit_execution_day"] = None
@@ -1021,6 +1020,10 @@ def apply_policy(
                        put_target_contract=contract,
                        v13_parent_puts_per_full_core=(anchor["verified_parent_puts"] if fix12_active(day) else int(2*qty)),
                        total_put_target_qty_normalized=qty+float(out.get("momentum_put_target_qty_normalized", 0.0)))
+    if close_confirmed and monthly_priority and day >= put_execution.MONTHLY_FROM:
+        # Route changes and even a zero target do not reset the old hedge at D.
+        for key in ("v14_core_put_entry_premium", "v14_core_put_profit3x_eligible"):
+            target[key] = state[key]
     if not target.get("v14_profit_pending"):
         target.pop(IM_PROFIT_REENTRY_PARENT, None)
     out.update(target)
