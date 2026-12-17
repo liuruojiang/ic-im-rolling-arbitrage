@@ -117,6 +117,10 @@ def checked_prices(plan: dict, prices: list[dict], day: date) -> dict[tuple, flo
     result = {}
     for row in prices:
         key = (row["contract"], row.get("security_id"), row.get("kind", "option"))
+        if "monthly_cap_open_qty" in plan and (
+                isinstance(row.get("openprice"), bool) or not isinstance(row.get("openprice"), (int, float))
+                or not isinstance(row.get("source"), str)):
+            raise RuntimeError("Monthly seller cap opening requires numeric prices and source labels")
         price = float(row["openprice"])
         if (key in result or as_day(row["price_day"]) != day
                 or not math.isfinite(price) or price <= 0
@@ -134,6 +138,7 @@ def short_plan(product: str, signal: dict, anchor: dict, target: dict, action: s
     # open. Keep the pre-close snapshot intact for independent ledger binding.
     close_core = signal.get("core_eod_contract") or anchor.get("post_core_contract") or signal.get("core_current")
     required = [dict(contract=contract, security_id=target.get("v14_short_put_security_id"), kind="option")]
+    cap_open = None
     if action == "ROLL_SHORT_PUT":
         required.append(dict(contract=anchor["v14_short_put_contract"],
                              security_id=anchor.get("v14_short_put_security_id"), kind="option"))
@@ -150,7 +155,13 @@ def short_plan(product: str, signal: dict, anchor: dict, target: dict, action: s
         # Both plans still need their own verified prices on the same opening.
         import ic_im_v1_4_policy as policy
 
-        if qty > 0 and not policy.fix12_active(signal["market_date"]):
+        if (product == "IM" and as_day(signal["market_date"]) >= MONTHLY_FROM
+                and signal.get("option_monthly_reset_due") is True
+                and qty > float(target["v14_short_put_qty_normalized"])):
+            # The Friday selection does not replace the old hedge until Monday
+            # close. Only the excess on the old contract exits with seller entry.
+            cap_open = float(target["v14_short_put_qty_normalized"])
+        if cap_open is not None or (qty > 0 and not policy.fix12_active(signal["market_date"])):
             if not core:
                 raise RuntimeError("Short-Put plan lacks the protective core identity")
             required.append(dict(contract=core, security_id=anchor.get("v14_core_put_security_id")
@@ -166,7 +177,8 @@ def short_plan(product: str, signal: dict, anchor: dict, target: dict, action: s
                 action=action, new_contract=contract, new_security_id=target.get("v14_short_put_security_id"),
                 new_qty=float(target["v14_short_put_qty_normalized"]),
                 signal_premium=float(target["v14_short_put_entry_premium"]),
-                required_quotes=required, previous_anchor=previous, execution_revision=REVISION)
+                required_quotes=required, previous_anchor=previous, execution_revision=REVISION,
+                **({"monthly_cap_open_qty": cap_open} if cap_open is not None else {}))
 
 
 def project_short_open(product: str, anchor: dict, event: dict, day: date) -> dict:
@@ -207,13 +219,25 @@ def project_short_open(product: str, anchor: dict, event: dict, day: date) -> di
                           post_put_equivalent_units=.5*total)
         return result
     prices = checked_prices(plan, event["prices"], day)
+    result = deepcopy(anchor)
     if product == "IM":
         import ic_im_v1_4_policy as policy
 
         if (policy.fix12_active(plan["signal_day"])
                 and float(anchor.get("verified_core_put_qty_normalized", 0.)) > float(plan["new_qty"])):
-            raise RuntimeError("Short-Put opening requires its synchronized core-Put cap reduction")
-    result = deepcopy(anchor)
+            frozen = (anchor.get("monthly_put_pending") or {}).get("plan") or {}
+            qty = float(plan["new_qty"])
+            old = anchor.get("post_core_put_contract")
+            if (plan.get("monthly_cap_open_qty") != qty or plan["action"] != "ENTER_SHORT_PUT"
+                    or (old, None, "option") not in prices or frozen.get("execution") != str(day)
+                    or frozen.get("decision") != str(plan["signal_day"])
+                    or frozen.get("old") != monthly_legs("IM", anchor)
+                    or frozen["new"]["core"]["qty"] > qty):
+                raise RuntimeError("Short-Put opening requires its synchronized core-Put cap reduction")
+            total = qty + float(anchor["verified_momentum_put_qty_normalized"])
+            result.update(verified_core_put_qty_normalized=qty, post_core_put_equivalent_units=.5 * qty,
+                          verified_total_put_qty_normalized=total, verified_put_qty_normalized=total,
+                          post_put_equivalent_units=.5 * total)
     result["v14_short_put_entry_premium"] = prices[(plan["new_contract"], plan.get("new_security_id"), "option")]
     result["v14_short_put_entry_price_day"] = day
     result["v14_short_put_cost_basis"] = "confirmed_dated_open"
@@ -352,15 +376,21 @@ def monthly_symbols(plan):
 def project_monthly(product, anchor, event, day):
     pending = anchor["monthly_put_pending"]
     plan = pending["plan"]
+    expected_old = deepcopy(plan["old"])
+    if (product == "IM" and anchor.get("v14_route_state") == "short_put"
+            and anchor.get("v14_short_put_cost_basis") == "confirmed_dated_open"
+            and str(anchor.get("v14_short_put_entry_price_day")) == str(day)):
+        expected_old["core"]["qty"] = min(expected_old["core"]["qty"], float(anchor["v14_short_put_qty_normalized"]))
     if (plan["product"] != product or plan["revision"] != MONTHLY_REVISION or plan["execution"] != str(day)
             or plan["decision"] != str(anchor["last_verified_day"]) or event.get("phase") != "close"
-            or not same_plan(plan, event.get("plan")) or monthly_legs(product, anchor) != plan["old"]):
+            or not same_plan(plan, event.get("plan")) or monthly_legs(product, anchor) != expected_old):
         raise RuntimeError("月度Put收盘证据与已锁定计划不符")
     prices = {}
     for row in event["prices"]:
         key = row["contract"], row.get("security_id")
         value = row["close"]
-        if (key in prices or row["day"] != str(day) or not row.get("source") or isinstance(value, bool)
+        if (key in prices or row["day"] != str(day) or not isinstance(row.get("source"), str)
+                or not row["source"].strip() or isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(float(value)) or float(value) <= 0):
             raise RuntimeError("月度Put收盘价格缺失、重复或错日")
         prices[key] = float(value)
@@ -368,7 +398,12 @@ def project_monthly(product, anchor, event, day):
         raise RuntimeError("月度Put旧新腿报价不完整")
     result = deepcopy(anchor)
     result.pop("monthly_put_pending")
-    result.update(deepcopy(pending["positions"]))
+    positions = pending["positions"]
+    if (monthly_holdings(product, positions) != positions
+            or {"verified_put_monthly_reset_date", "v14_core_put_entry_premium",
+                "v14_core_put_profit3x_eligible"} & positions.keys()):
+        raise RuntimeError("月度Put计划不得覆盖独立路线或成本")
+    result.update(deepcopy(positions))
     if monthly_legs(product, result) != plan["new"]:
         raise RuntimeError("月度Put仓位与锁定数量不符")
     core = plan["new"]["core"]

@@ -7183,8 +7183,7 @@ def _v14_ordinary_open_evidence(
         return {"status": put_execution.RETRY_OPEN_STATUS if market_date >= put_execution.OPEN_EVIDENCE_EFFECTIVE_DATE
                 else "closed_missed_execution_day", "plan": plan,
                 "reason": f"需对 {execution_day} 执行 historical_replay，保留原计划和原执行日"}
-    # A monthly reset is a same-day close event and has priority over a
-    # preselected ordinary opening change on that date.
+    # Monthly selection supersedes the ordinary plan, except for seller caps.
     if (market_date == _third_friday(market_date.year, market_date.month)
             and plan.get("seller_cap_before_monthly") is not True):
         return {"status": "closed_monthly_priority", "plan": plan}
@@ -7289,6 +7288,14 @@ def _v14_monthly_close_event(product, plan, day, clock, quote_cache):
     if plan["execution"] != str(day) or day > clock.date() or (
             day == clock.date() and _market_phase(clock) != "收盘后"):
         raise RuntimeError("月度Put尚未到指定收盘")
+    def positive(value, label):
+        if isinstance(value, (bool, np.bool_)) or value is None:
+            raise RuntimeError(f"月度Put{label}无效")
+        number = float(value)
+        if not math.isfinite(number) or number <= 0:
+            raise RuntimeError(f"月度Put{label}无效")
+        return number
+
     prices = []
     for code, sid in put_execution.monthly_symbols(plan):
         if product == "IC":
@@ -7304,10 +7311,23 @@ def _v14_monthly_close_event(product, plan, day, clock, quote_cache):
                 raise RuntimeError("IC月度Put收盘合约缺失或重复")
             row = exact.iloc[0]
             _require_held_ic_put_identity(code, sid, row, day)
-            if stamp.get("quote_kind") != "daily_close":
-                _require_selected_510500_quote_time(row, clock, day, source=source,
-                    chain_evidence=chain.attrs.get("expiry_evidence"))
-            price = float(row["last"])
+            if not source or source == "unknown":
+                raise RuntimeError("IC月度Put缺少行情来源")
+            if "volume" in row and not positive(row["volume"], "成交量").is_integer():
+                raise RuntimeError("IC月度Put成交量非整数")
+            price = positive(row["last"], "报价")
+            _require_selected_510500_quote_time(row, clock, day, source=source,
+                chain_evidence=chain.attrs.get("expiry_evidence"))
+            # Monitoring tolerates a delayed Sina quote. A pre-close last
+            # trade alone cannot establish the closing mark for execution.
+            observed = row.get("source_stamp")
+            if str(stamp["time"]) < "150000" or (
+                    observed is not None and observed.astimezone(BEIJING).time() < time(15)):
+                closes = fetch_option_closes(sid, required_day=day)
+                if closes.attrs.get("source") not in {"Sina", "Eastmoney"} or pd.Timestamp(day) not in closes.index:
+                    raise RuntimeError("IC月度Put盘中末价缺少同日收盘核验")
+                price = positive(closes.loc[pd.Timestamp(day)], "日收盘价")
+                source = f"{source}核验身份、{closes.attrs['source']}日收盘"
         else:
             if "MO" not in quote_cache:
                 quote_cache["MO"] = fetch_cffex_quotes("MO", clock)
@@ -7317,9 +7337,25 @@ def _v14_monthly_close_event(product, plan, day, clock, quote_cache):
             if len(exact) != 1 or str(chain.attrs.get("source_date"))[:10] != str(day):
                 raise RuntimeError("IM月度Put收盘合约缺失、重复或错日")
             row = exact.iloc[0]
-            if "estimate" in str(row.get("pricing_basis", "")):
-                raise RuntimeError("IM月度Put收盘不得以估算价成交")
-            price = float(row["lastprice"])
+            if (str(row.get("source_date")) != str(day) or row.get("source", source) != source
+                    or not positive(row.get("volume"), "成交量").is_integer()):
+                raise RuntimeError("IM月度Put逐行行情来源、日期或成交量无效")
+            if source == "中金所官方日行情":
+                basis, raw = "official_close", "raw_close"
+            elif source in {"中金所官方", "东方财富"}:
+                basis, raw = "source_last_quote", "raw_lastprice"
+                # Last trade times may differ. Require the validated feed's
+                # close snapshot, not a closing trade in every contract.
+                snapshot = datetime.fromisoformat(str(chain.attrs.get("source_snapshot_at") or ""))
+                stamp = quote_snapshot_guard.validate_snapshot_time(
+                    snapshot, _iv_observation_clock(clock), day, "IM月度Put")
+                if stamp.date() != day:
+                    raise RuntimeError("IM月度Put收盘快照错日")
+            else:
+                raise RuntimeError("IM月度Put缺少可核验的报价来源")
+            price = positive(row["lastprice"], "报价")
+            if row.get("pricing_basis") != basis or positive(row.get(raw), "原始收盘") != price:
+                raise RuntimeError("IM月度Put不得用估算价或不一致报价替代收盘")
             if source == "东方财富":
                 verify_sina_option_quote(code, day, price, clock)
         prices.append(dict(contract=code, security_id=sid, day=str(day), source=source, close=price))
@@ -7534,6 +7570,12 @@ def _apply_v14_live_policy(
                               v14_core_put_qty=int(qty))
         _v14_prepare_lifecycle_evidence(product, signal, anchor, mo_quotes)
         mark, target_entry = _v14_option_mark(product, signal, mo_quotes)
+        # A different quote-feed snapshot must not trigger a 3x replacement
+        # on the very close which established the monthly entry premium.
+        if (str(anchor.get("monthly_put_completed_on")) == str(day)
+                and not v14_policy.retain_ic_core_pending_settlement(product, day, anchor)
+                and anchor.get("v14_core_put_profit3x_eligible")):
+            mark = anchor["v14_core_put_entry_premium"]
         signal["v14_core_put_mark"] = mark
         signal["v14_core_put_target_entry_premium"] = target_entry
         current_short = anchor.get("v14_short_put_contract")
@@ -7658,6 +7700,19 @@ def _v14_committed_open_prices(product: str, plan: dict[str, Any], day: date,
             row = _quote_row(chain, contract)
             if row is None or "openprice" not in row:
                 raise RuntimeError(f"{contract} lacks its specified-day openprice")
+            if "monthly_cap_open_qty" in plan:
+                # Check the original row before float(True) or str(None) can
+                # masquerade as a verified opening price or source.
+                source_name = chain.attrs.get("source")
+                if (chain["instrument"].eq(contract).sum() != 1
+                        or isinstance(row["openprice"], (bool, np.bool_))
+                        or not isinstance(source_name, str) or not source_name.strip()
+                        or "source_date" in row and str(row["source_date"])[:10] != str(day)
+                        or "volume" in row and (isinstance(row["volume"], (bool, np.bool_))
+                            or not math.isfinite(float(row["volume"])) or float(row["volume"]) <= 0
+                            or not float(row["volume"]).is_integer())
+                        or "estimate" in str(row.get("pricing_basis", ""))):
+                    raise RuntimeError("月度Put卖方同步限额开盘报价缺失、重复或错日")
             price, source = float(row["openprice"]), str(chain.attrs.get("source", ""))
             if key == "MO" and source == "东方财富":
                 verify_sina_option_open(contract, day, price, clock)
@@ -7942,6 +7997,8 @@ def _build_live_trade_signal(
         market_date == _third_friday(market_date.year, market_date.month))
     monthly_pending = LIVE_CONTINUATION_ANCHOR[product].get("monthly_put_pending")
     monthly_event = None
+    if monthly_pending and not bridge_from_anchor:
+        raise RuntimeError("月度Put已由本日收盘账本锁定，请读取已存报告，禁止同日再选")
     if monthly_pending and bridge_from_anchor:
         if monthly_pending["plan"]["execution"] != str(market_date):
             raise RuntimeError("月度Put计划不得跳日执行")
@@ -9120,6 +9177,7 @@ def _build_live_trade_signal(
             signal["monthly_put_plan"] = put_execution.monthly_plan(product, LIVE_CONTINUATION_ANCHOR[product], signal)
         else:
             signal["monthly_put_reference"] = put_execution.monthly_legs(product, signal, target=True)
+    option_maintenance_notice.validate_monthly(product, signal, _option_maintenance_session)
     if product == "IC":
         _refresh_ic_put_text(signal, LIVE_CONTINUATION_ANCHOR[product])
     elif v14_policy.fix12_active(market_date):
@@ -9495,6 +9553,8 @@ class ICIMMainlinesBot:
                         if _now_beijing().date() >= fear_grid.SOURCE_POLICY_DATE:
                             reference = fear_grid.observed_in_batch("jiu", _now_beijing().date()) or {}
                             fear_line += fear_grid.reference_disclosure(reference) + "\n\n"
+                    if header_maintenance and _now_beijing().date() >= put_execution.MONTHLY_FROM:
+                        msg.write(f"**{product} 月度Put盘中参考合约与数量未核验，未锁定。**\n\n")
                     wait_hint = (f"指数日线尚未更新，请稍后重试（状态：{exc.status}）。"
                                  if getattr(exc, "status", None) == DailyOHLCVNotReady.status else "")
                     if not wait_hint and getattr(exc, "waiting_sources", []):
@@ -9529,6 +9589,8 @@ class ICIMMainlinesBot:
                                   f"持久化状态未确认：{type(observer_exc).__name__}: {observer_exc}。\n\n")
                 with _isolated_product_report(msg, product) as product_msg:
                     if live.get("diagnostic_only"):
+                        if header_maintenance and _now_beijing().date() >= put_execution.MONTHLY_FROM:
+                            product_msg.write(f"**{product} 月度Put盘中参考合约与数量未核验，未锁定。**\n\n")
                         _write_diagnostic_signal(product_msg, product, live)
                         try:
                             _write_last_verified_snapshot(product_msg, product)
@@ -9545,8 +9607,17 @@ class ICIMMainlinesBot:
                     except Exception as notice_exc:
                         monthly_notice = None
                         product_msg.write(f"⚠️ 月度Put维护提醒无法核验，已跳过：{type(notice_exc).__name__}: {notice_exc}。\n\n")
+                    deferred = put_execution.as_day(live["market_date"]) >= put_execution.MONTHLY_FROM
+                    if deferred:
+                        option_maintenance_notice.validate_monthly(product, live, _option_maintenance_session)
+                        if not monthly_notice and any(live.get(k) for k in (
+                                "monthly_put_locked", "monthly_put_plan", "monthly_put_close_event",
+                                "monthly_put_reference")):
+                            raise RuntimeError("月度Put时点未通过展示核验")
                     if monthly_notice:
                         product_msg.write(monthly_notice + "\n\n")
+                    if live.get("monthly_put_locked"):
+                        product_msg.write("**今日收盘以已锁定的月度计划为准。下表的下一交易日预估基于换仓前持仓，收盘后再核算。**\n\n")
                     published = fear_grid.publication_view(live)
                     grid_confirmed = published.get("grid_target_confirmed", True)
                     product_msg.write(f"**{live.get('iv_warning', {}).get('text', 'IV预警：N/A（旧记录未包含监测值）')}**\n\n")
@@ -9601,11 +9672,11 @@ class ICIMMainlinesBot:
                             "若价内行权/现金结算，则进入模型承接与恢复路线。"
                             "这是策略条件分支，实际账户成交、行权和交割由用户自行处理。\n\n"
                         )
-                    if product == "IM" and live.get("put_monthly_reset_preview") and not monthly_notice:
+                    if product == "IM" and live.get("put_monthly_reset_preview") and not monthly_notice and not deferred:
                         product_msg.write(f"月度Put维护预告：{live['put_monthly_reset_execution_date']}执行；当天按已持有IM价格重选，当前不锁定新合约。\n\n")
-                    if product == "IC" and live.get("option_monthly_reset_preview") and not monthly_notice:
+                    if product == "IC" and live.get("option_monthly_reset_preview") and not monthly_notice and not deferred:
                         product_msg.write(f"月度Put维护预告：{live['option_monthly_reset_execution_date']}收盘执行；今日仅预告，不重复重选或记为已维护。\n\n")
-                    if product == "IM" and live.get("option_monthly_reset_due") and not monthly_notice:
+                    if product == "IM" and live.get("option_monthly_reset_due") and not monthly_notice and not deferred:
                         product_msg.write(f"月度Put执行日：{live['put_monthly_reset_execution_date']}；参考{live['put_reference_future']}，取价日{live.get('put_reference_price_date', live['market_date'])}。盘中为待收盘确认的候选，收盘结果是当日研究执行记录，不是下一日重新选约指令。\n\n")
                     profit_status = live.get("v14_profit_reentry_status")
                     ordinary_status = live.get("v14_ordinary_put_open_status")
@@ -9635,9 +9706,10 @@ class ICIMMainlinesBot:
                                   f"新腿{short_pending['new_contract']}、数量{short_pending['new_qty']:g}；"
                                   "候选收盘价不作为入场成本，取得开盘证据前不启用衰减展期。\n\n")
                     put_timing = (
-                        f"收盘锁定，{live['next_trade_date']} 收盘执行" if live.get("monthly_put_revision")
+                        "今日收盘按已锁定计划执行，表内仅为下一日预估" if live.get("monthly_put_locked")
+                        else f"收盘锁定，{live['next_trade_date']} 收盘执行" if live.get("monthly_put_revision")
                         else f"{put_target_day}；盘尾复核，当天收盘维护（非T+1）" if monthly_put_today
-                        else "预定维护日收盘模型记录（非T+1）" if live.get("option_monthly_reset_due")
+                        else "预定维护日收盘模型记录（非T+1）" if live.get("option_monthly_reset_due") and not deferred
                         else "T收盘预选 → T+1开盘" if profit_status == "scheduled_t_plus_1_open"
                         else "本交易日开盘纸面确认" if profit_status == "confirmed_open_research_price"
                         else "T收盘预选 → T+1开盘待确认" if live.get("v14_ordinary_put_plan_status") == "scheduled_t_plus_1_open"

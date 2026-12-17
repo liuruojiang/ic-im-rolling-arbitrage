@@ -598,3 +598,126 @@ def test_im_monthly_preview_allows_short_roll_without_locking_three_x():
     assert result["v14_short_put_open_pending"]["execution_day"] == date(2026, 12, 18)
     assert result["v14_profit_pending"] is False
 
+
+
+
+def test_monthly_put_seller_transition(monkeypatch, tmp_path):
+    """A controlled two-session seller entry with a new monthly long strike."""
+    import ic_im_put_execution_v1 as execution
+
+    day, next_day = date(2026, 12, 18), date(2026, 12, 21)
+
+    class Clock(datetime):
+        session = day
+
+        @classmethod
+        def now(cls, tz=None):
+            now = datetime.combine(cls.session, time(18), tzinfo=bot.BEIJING)
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(state, "datetime", Clock)
+    monkeypatch.setattr(bot.fear_grid, "EFFECTIVE_SIGNAL_DATE", date(2100, 1, 1))
+    monkeypatch.setattr(bot, "_OFFICIAL_EXCHANGE_CALENDAR_YEARS", frozenset({2026, 2027}))
+    roll_state = bot.quarter_roll.roll_state
+
+    def listing(product, held, listed, *args):
+        # Advance the older fixture's two quarterly futures by one quarter.
+        if listed == [product + "2612", product + "2703"]:
+            listed = [product + "2703", product + "2706"]
+        return roll_state(product, held, listed, *args)
+
+    monkeypatch.setattr(bot.quarter_roll, "roll_state", listing)
+    before = old_fixture._record()
+    previous = "2026-12-17"
+    before["verified_day"] = previous
+    for product, anchor in before["products"].items():
+        anchor.update(last_verified_day=previous, post_core_contract=product + "2703")
+    before["products"]["IM"].update(
+        post_put_contract="MO2703-P-7100", post_core_put_contract="MO2703-P-7100",
+        verified_parent_puts=4, verified_core_put_qty_normalized=2.,
+        verified_put_qty_normalized=2., verified_total_put_qty_normalized=2.,
+        post_core_put_equivalent_units=1., post_put_equivalent_units=1.)
+    before["digest"] = state._digest(before)
+    store = state.StateStore(tmp_path)
+    store._atomic_write(store.latest_path, before)
+    store._atomic_write(store.journal_dir / f"000000-{previous}.json", before)
+    anchors = state.anchors_from_record(store.load_latest())
+    signals = {}
+    for product, anchor in anchors.items():
+        extra = dict(option_monthly_reset_due=True, option_monthly_reset_execution_date=day,
+                     put_monthly_reset_execution_date=day)
+        if product == "IM":
+            extra.update(momentum_120=.1, valuation_puts_per_full_core=1,
+                         core_put_action="RESIZE_OR_ROLL", core_put_target_contract="MO2703-P-7200",
+                         put_target_contract="MO2703-P-7200")
+        signal = old_fixture._signal(product, anchor, day, candidate=seller() if product == "IM" else None, extra=extra)
+        signal.update(v14_opening_events=[], monthly_put_plan=execution.monthly_plan(product, anchor, signal))
+        signals[product] = signal
+    record = store.append_confirmed_signals(before, signals)
+    held = state.anchors_from_record(state.StateStore(tmp_path).load_latest())
+    assert held["IM"]["verified_core_put_qty_normalized"] == 2.
+    assert held["IM"]["post_core_put_contract"] == "MO2703-P-7100"
+    assert not held["IM"]["v14_ordinary_put_pending"]
+    plan = held["IM"]["v14_short_put_open_pending"]
+    assert plan["monthly_cap_open_qty"] == 1.5
+    assert {r["contract"] for r in plan["required_quotes"]} == {"MO2703-P-7100", "IM2703", "MO2701-P-6500"}
+    short = dict(kind="short_put", plan=plan, status="confirmed_open_research_price",
+                 prices=[dict(**r, price_day=next_day, openprice=90., source="controlled")
+                         for r in plan["required_quotes"]])
+    with pytest.raises(RuntimeError):
+        execution.project_short_open("IM", held["IM"], dict(short, prices=short["prices"][:-1]), next_day)
+    for patch in (dict(openprice=True), dict(source=1)):
+        bad = deepcopy(short)
+        bad["prices"][-1].update(patch)
+        with pytest.raises(RuntimeError):
+            execution.project_short_open("IM", held["IM"], bad, next_day)
+    held["IM"] = execution.project_short_open("IM", held["IM"], short, next_day)
+    assert held["IM"]["verified_core_put_qty_normalized"] == 1.5
+    assert held["IM"]["post_core_put_contract"] == "MO2703-P-7100"
+    assert held["IM"]["v14_core_put_entry_premium"] == 400.
+    Clock.session = next_day
+    for product, anchor in held.items():
+        plan = anchor["monthly_put_pending"]["plan"]
+        event = dict(phase="close", plan=plan, prices=[
+            dict(contract=c, security_id=i, day=str(next_day), source="controlled", close=.3 if product == "IC" else 300.)
+            for c, i in execution.monthly_symbols(plan)])
+        opened = execution.project_monthly(product, anchor, event, next_day)
+        signal = old_fixture._signal(product, opened, next_day)
+        if product == "IC":
+            signal["v14_core_put_current_contract"] = opened["v14_core_put_contract"]
+        signal.update(v14_opening_events=[short] if product == "IM" else [], monthly_put_close_event=event,
+                      v14_core_put_mark=opened["v14_core_put_entry_premium"])
+        signals[product] = signal
+    for key, val in (("v14_route_state", "cash_wait"), ("v14_core_put_qty", 50), ("verified_total_put_delta", .9)):
+        bad = deepcopy(record)
+        bad["products"]["IC"]["monthly_put_pending"]["positions"][key] = val
+        bad["digest"] = state._digest(bad)
+        with pytest.raises(RuntimeError, match="冻结仓位"):
+            state.anchors_from_record(bad)
+    for key, val in (("v14_core_put_mark", 1000.), ("v14_core_put_profit3x_eligible", False)):
+        bad = deepcopy(signals)
+        bad["IM"][key] = val
+        with pytest.raises(RuntimeError, match="月度Put"):
+            state.derive_next_anchors(record, bad)
+    stored = store.append_confirmed_signals(record, signals)
+    for attack in ("missing", "different", "wrong_cost", "wrong_price"):
+        invalid = deepcopy(stored)
+        saved = invalid["signals"]["IM"]
+        if attack == "missing":
+            del saved["monthly_put_close_event"]
+        elif attack == "different":
+            saved["monthly_put_close_event"]["plan"]["old"]["core"]["qty"] = 900
+        elif attack == "wrong_cost":
+            invalid["products"]["IM"]["v14_core_put_entry_premium"] = 505
+        else:
+            for row in saved["monthly_put_close_event"]["prices"]:
+                row["close"] = 505
+        invalid["digest"] = state._digest(invalid)
+        with pytest.raises(RuntimeError):
+            state._validate_monthly_successor(record, invalid)
+    final = state.anchors_from_record(state.StateStore(tmp_path).load_latest())
+    assert final["IM"]["verified_core_put_qty_normalized"] == 1.5
+    assert final["IM"]["post_core_put_contract"] == "MO2703-P-7200"
+    assert final["IM"]["v14_core_put_entry_premium"] == 300.
+    assert final["IC"]["v14_core_put_entry_premium"] == .3
+    assert not any(row.get("monthly_put_pending") for row in final.values())
