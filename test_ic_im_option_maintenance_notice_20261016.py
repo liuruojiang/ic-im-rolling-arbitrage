@@ -318,6 +318,15 @@ def test_native_monthly_execution_day_is_separate_from_following_signal(product,
                 option_monthly_reset_execution_date=None, put_monthly_reset_execution_date=None,
                 monthly_put_locked=dict(revision=pe.MONTHLY_REVISION, product=product, decision="2026-12-18",
                                         execution=str(day), old=dict(core=old_core, momentum=empty), new=legs))
+    from test_icim_valuation_only_20261221 import snapshot
+    for name in list(item):
+        if name.startswith(("fear_", "jiu_", "grid_decision_")) or name == "grid_pending_digest":
+            del item[name]
+    item.update(snapshot(False))
+    item.update(product=product, score=.5, grid_policy=strategy.grid_rule(product, day))
+    strategy.v14_policy.attach_core_calibration(item)
+    monkeypatch.setattr(strategy.fear_grid, "_validation_clock",
+                        lambda: datetime(2026,12,21,14,17,tzinfo=strategy.BEIJING))
     chunks = []
     class Capture:
         @contextmanager

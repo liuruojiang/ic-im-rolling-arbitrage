@@ -718,7 +718,10 @@ def has_original(root, product, day):
 
 
 def _original_required_roles(product, day=None):
-    roles = {"market.live", "cffex.quotes", "rate.resolve", "fear.score"}
+    from ic_im_fear_grid_v1 import VALUATION_ONLY_FROM
+    roles = {"market.live", "cffex.quotes", "rate.resolve"}
+    if day is None or day < VALUATION_ONLY_FROM:
+        roles.add("fear.score")
     if product == "IC":
         roles |= {"ic.months", "ic.etf", "ic.chain"}
         if day is not None and day >= expiry_evidence.EFFECTIVE_SIGNAL_DATE:
@@ -889,11 +892,13 @@ def capture_daily(strategy, root, clock):
                                 submit("mo.quotes_and_verification", collect_mo)
                             submit("cffex.quotes", lambda: strategy.fetch_cffex_quotes(product, clock))
                             submit("market.live", lambda: strategy.live_proxy(product, clock))
-                            submit("fear.score", lambda: getattr(strategy, "_fear_score_evidence",
-                                                                  strategy.fear_grid.fetch_score)(day, "close"))
+                            from ic_im_fear_grid_v1 import VALUATION_ONLY_FROM
+                            if day < VALUATION_ONLY_FROM:
+                                submit("fear.score", lambda: getattr(strategy, "_fear_score_evidence",
+                                                                     strategy.fear_grid.fetch_score)(day, "close"))
+                                if hasattr(strategy, "_fear_reference_evidence"):
+                                    submit("fear.reference", lambda: strategy._fear_reference_evidence(day))
                             submit("rate.resolve", lambda: strategy._gov10y_for_day(product, day))
-                            if hasattr(strategy, "_fear_reference_evidence"):
-                                submit("fear.reference", lambda: strategy._fear_reference_evidence(day))
                             while pending:
                                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                                 for future in done:

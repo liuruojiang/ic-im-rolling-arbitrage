@@ -136,6 +136,13 @@ def im_ordinary_plan_parent(anchor: dict[str, Any], signal: dict[str, Any],
     return int(anchor["verified_parent_puts"])
 
 
+def profit_threshold_met(day, mark, entry):
+    multiple = PROFIT_MULTIPLE * float(entry)
+    return float(mark) >= multiple or (
+        put_execution.as_day(day) >= put_execution.WEIGHTED_CORE_FROM
+        and math.isclose(float(mark), multiple, rel_tol=1e-14))
+
+
 def preserve_im_cap_basis(anchor: dict[str, Any], signal: dict[str, Any], core: dict[str, Any]) -> bool:
     """An unchanged ordinary selection keeps its entry price when only the cap moves."""
     return (
@@ -145,6 +152,8 @@ def preserve_im_cap_basis(anchor: dict[str, Any], signal: dict[str, Any], core: 
         and core["old_contract"] == core["new_contract"]
         and min(core["old_qty"], core["new_qty"]) > 0
         and not math.isclose(core["old_qty"], core["new_qty"], abs_tol=1e-12)
+        and (put_execution.as_day(signal["market_date"]) < put_execution.WEIGHTED_CORE_FROM
+             or core["new_qty"] < core["old_qty"])
         and bool(anchor.get("v14_core_put_profit3x_eligible"))
     )
 
@@ -412,7 +421,34 @@ def project_ordinary_open(product: str, anchor: dict[str, Any], plan: dict[str, 
             verified_total_put_qty_normalized=core_qty + momentum_qty,
             verified_parent_puts=int(plan["parent_puts"]),
         )
-    if core.get("changed") and not (product == "IM" and fix12_active(plan["signal_day"])
+    execution_day = put_execution.as_day(plan.get("execution_day", signal_day))
+    if execution_day >= put_execution.WEIGHTED_CORE_FROM:
+        required = {(leg[side+"_contract"], leg.get(side+"_security_id"))
+                    for leg in plan["legs"].values() if leg["changed"]
+                    for side in ("old", "new") if leg[side+"_qty"] > 0}
+        confirmed = {}
+        for row in prices or ():
+            key = row["contract"], row.get("security_id")
+            value = row["openprice"]
+            if (key in confirmed or not isinstance(row.get("source"), str) or not row["source"].strip()
+                    or str(row.get("price_day")) != str(execution_day) or isinstance(value, bool)
+                    or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0):
+                raise RuntimeError("普通Put开盘价格缺失、重复、无来源或错日")
+            confirmed[key] = value
+        if set(confirmed) != required:
+            raise RuntimeError("普通Put开盘证据与锁定腿不符")
+        old = put_execution.monthly_legs(product, anchor)["core"]
+        if (old["qty"] != core["old_qty"] or (old["qty"] and
+                (old["contract"], old["security_id"]) != (core["old_contract"], core.get("old_security_id")))):
+            raise RuntimeError("普通Put核心旧腿与已核验持仓不符")
+        new = put_execution.monthly_legs(product, result)["core"]
+        if core["changed"]:
+            premium = confirmed.get((new["contract"], new["security_id"]))
+            result["v14_core_put_entry_premium"] = put_execution.core_basis(anchor, old, new, premium)
+            result["v14_core_put_profit3x_eligible"] = core_qty > 0
+        elif new != old:
+            raise RuntimeError("普通Put未变更核心腿却更换持仓")
+    elif core.get("changed") and not (product == "IM" and fix12_active(plan["signal_day"])
                                     and plan.get("preserve_core_entry_basis") is True):
         if core_qty > 0:
             matches = [item for item in (prices or [])
@@ -821,7 +857,7 @@ def apply_policy(
         and bool(target.get("v14_core_put_profit3x_eligible"))
         and entry is not None and mark is not None
         and math.isfinite(float(mark))
-        and float(mark) >= PROFIT_MULTIPLE * float(entry)
+        and profit_threshold_met(day, mark, entry)
     )
     concurrent_roll = fix12_active(day) and action == "ROLL_SHORT_PUT"
     profit_action_allowed = action == "HOLD" or concurrent_roll or (
@@ -1052,3 +1088,56 @@ def apply_policy(
     validate_extension(product, target)
     put_execution.require_supported_ic_contracts(product, out)
     return out
+
+
+CORE_BAND_FROM = date(2026, 12, 21)
+CORE_BAND_REVISION = "icim_ordinary_band_20261221_v1"
+
+
+def ordinary_lots(lots, equity, close):
+    """Only for an independently verified, stable ordinary futures sleeve."""
+    if (type(lots) is not int or lots <= 0 or any(type(x) not in (int, float)
+            or not math.isfinite(x) or x <= 0 for x in (equity, close))):
+        raise ValueError("普通底仓需正整数手、分账净权益及期货收盘价")
+    from decimal import Decimal
+    capital, unit = Decimal(str(equity)), Decimal(str(close))*200
+    def inside(n):
+        return 45*capital <= unit*n*100 <= 55*capital
+    if inside(lots):
+        return "inside", lots
+    target = int((capital + unit) // (2*unit))
+    return ("resize", target) if inside(target) else ("no_integer", lots)
+
+
+def core_calibration(signal):
+    """Normalized account. Never infer economic lots from a 0.5x policy weight."""
+    route = signal.get("v14_route_state")
+    if route not in {"future", "recovery_future", "cash_wait", "assigned_etf", "short_put"}:
+        raise RuntimeError("未核实核心路线")
+    target = signal["core_units_target"]
+    if isinstance(target, bool) or target != (.5 if route in {"future", "recovery_future"} else 0.):
+        raise RuntimeError("底仓目标与路线不符")
+    if route != "future" or signal.get("core_units_current") != .5 or signal.get("v14_action") == "EXIT_RECOVERY_AT_BREAKEVEN":
+        status, result = "not_ordinary", "本期非连续普通底仓，按原路线处理，不另作校准"
+    elif signal.get("roll_confirmed") or signal.get("core_current") != signal.get("core_target"):
+        status, result = "contract_transition", "按换约计划处理，不重复校准"
+    else:
+        status, result = "missing_economic_account", "缺分账净权益或实际底仓手数，实盘偏离与调量未判定"
+    info = dict(revision=CORE_BAND_REVISION, status=status, lower=.45, upper=.55,
+                target_weight=.5, target_lots=None, model_target=target)
+    text = ("普通底仓校准：收盘低于45%或高于55%时，次日开盘调向50%，边界不动，无整数解保留。"
+            f"模型核心目标 {target:g} 倍。{result}。不联动保护张数。")
+    return info, text
+
+
+def attach_core_calibration(signal):
+    if put_execution.as_day(signal["market_date"]) >= CORE_BAND_FROM:
+        signal["core_calibration"], signal["core_calibration_text"] = core_calibration(signal)
+
+
+def validate_core_calibration(signal):
+    if put_execution.as_day(signal["market_date"]) >= CORE_BAND_FROM:
+        expected, text = core_calibration(signal)
+        if (not put_execution.same_plan(expected, signal.get("core_calibration"))
+                or signal.get("core_calibration_text") != text):
+            raise RuntimeError("底仓校准证据、模型目标或展示不符")

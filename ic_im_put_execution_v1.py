@@ -313,6 +313,39 @@ def project_profit_open(product: str, anchor: dict, event: dict, day: date) -> d
     return result
 
 
+WEIGHTED_CORE_FROM = date(2026, 12, 21)
+
+
+def core_basis(anchor, old, new, price):
+    """One verified long-core transition. Full sale/re-entry is projected separately."""
+    previous, target = old["qty"], new["qty"]
+    if any(isinstance(q, bool) or not math.isfinite(q) or q < 0 for q in (previous, target)):
+        raise RuntimeError("核心Put数量非法")
+    if not target:
+        return None
+    if isinstance(price, bool) or not isinstance(price, (float, int)) or not math.isfinite(price) or price <= 0:
+        raise RuntimeError("核心Put成交价格非法")
+    if not previous or (old["contract"], old["security_id"]) != (new["contract"], new["security_id"]):
+        return price
+    basis = anchor.get("v14_core_put_entry_premium")
+    if (anchor.get("v14_core_put_profit3x_eligible") is not True or isinstance(basis, bool)
+            or not isinstance(basis, (float, int)) or not math.isfinite(basis) or basis <= 0):
+        raise RuntimeError("连续持仓核心Put缺少已核验成本")
+    if target <= previous:
+        return basis
+    return (previous * basis + (target - previous) * price) / target
+
+
+def monthly_core_mark(event):
+    """The confirmed close is not necessarily the position's moving average."""
+    core = event["plan"]["new"]["core"]
+    matches = [r["close"] for r in event["prices"]
+               if (r["contract"], r.get("security_id")) == (core["contract"], core["security_id"])]
+    if len(matches) != 1:
+        raise RuntimeError("月度Put核心收盘报价不唯一")
+    return matches[0]
+
+
 MONTHLY_FROM = date(2026, 12, 18)
 MONTHLY_REVISION = "monthly_put_next_close_20261218_v1"
 
@@ -418,7 +451,10 @@ def project_monthly(product, anchor, event, day):
             raise RuntimeError("结算待证时不得替换IC核心保护")
         result["monthly_put_completed_on"] = str(day)
         return result
-    result.update(v14_core_put_entry_premium=prices.get((core["contract"],core["security_id"])),
+    premium = prices.get((core["contract"], core["security_id"]))
+    if day >= WEIGHTED_CORE_FROM:
+        premium = core_basis(anchor, expected_old["core"], core, premium)
+    result.update(v14_core_put_entry_premium=premium,
                   v14_core_put_profit3x_eligible=core["qty"] > 0,
                   verified_put_monthly_reset_date=plan["decision"],
                   monthly_put_completed_on=str(day))

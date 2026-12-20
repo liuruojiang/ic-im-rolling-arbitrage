@@ -46,6 +46,8 @@ def resume_preopen(state_dir: Path, *, observed: dict | None = None) -> dict:
     if recovered is not None:
         return {"status": "confirmed", "verified_day": str(signal_day), "digest": recovered["digest"],
                 "journal_updated_at": recovered["updated_at"], "execution_cutoff": deadline.isoformat()}
+    if signal_day >= strategy.fear_grid.VALUATION_ONLY_FROM:
+        raise RuntimeError("纯估值网格缺少收盘账本，禁止盘前补取旧来源")
     store.load_pending_fear(current, signal_day)
     observation = strategy.fear_grid.fetch_score(signal_day, "close") if observed is None else observed
     updated = store.resolve_pending_fear(current, signal_day, observed=observation)

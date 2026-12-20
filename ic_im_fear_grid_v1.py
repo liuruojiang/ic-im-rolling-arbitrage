@@ -19,6 +19,10 @@ from zoneinfo import ZoneInfo
 import requests
 
 
+VALUATION_ONLY_FROM = date(2026, 12, 21)
+VALUATION_ONLY_REVISION = "icim_valuation_only_20261221_v1"
+VALUATION_GRID_NOTE = ("2026-12-21信号日起，IC估值≤0.5进、≥1.0出，IM估值≤0.9进、≥1.7出，"
+                       "各0.5倍，区间内保持。收盘确认，下一交易日开盘执行，网格不单独买Put。")
 EFFECTIVE_SIGNAL_DATE = date(2026, 10, 8)
 INTRADAY_FALLBACK_EFFECTIVE_DATE = date(2026, 10, 14)
 INTRADAY_POLICY_REVISION = "ic_im_intraday_fear_previous_session_20261014_v1"
@@ -89,6 +93,72 @@ def transition(
         reason = "both" if valuation_exit and fear_exit else "valuation" if valuation_exit else "fear"
         return 0.0, SOURCE_NONE, f"exit_{reason}"
     return GRID_UNITS, current_source, "hold_grid"
+
+
+def valuation_rule(product: str) -> dict[str, float]:
+    entry, exit_score = {"IC": (.5, 1.), "IM": (.9, 1.7)}[product]
+    return {"entry": entry, "exit": exit_score, "units": GRID_UNITS}
+
+
+def valuation_transition(product: str, current: float, source: str, score: float) -> tuple[float, str, str]:
+    if (isinstance(current, bool) or not isinstance(current, (int, float))
+            or source != source_for_legacy_units(current)
+            or isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score)):
+        raise ValueError("纯估值网格缺少合法估值分或已核验持仓来源")
+    rule = valuation_rule(product)
+    if not current and score <= rule["entry"]:
+        return GRID_UNITS, "valuation_only", "enter_valuation_only"
+    if current and score >= rule["exit"]:
+        return 0., SOURCE_NONE, "exit_valuation"
+    return current, source, "hold_grid" if current else "hold_flat"
+
+
+def validate_valuation_signal(signal: dict[str, Any], product: str) -> None:
+    """Validate a post-cutover signal independently of legacy data feeds."""
+    day = date.fromisoformat(str(signal["market_date"])[:10])
+    if (day < VALUATION_ONLY_FROM or signal.get("product") != product
+            or signal.get("grid_policy_revision") != VALUATION_ONLY_REVISION
+            or signal.get("grid_policy") != valuation_rule(product)
+            or any(type(v) not in (int, float) for v in signal["grid_policy"].values())
+            or any(k.startswith(("fear_", "jiu_", "grid_decision_")) or k == "grid_pending_digest"
+                   for k in signal)):
+        raise RuntimeError(f"{product}纯估值网格规则或字段错误")
+    evidence = signal.get("valuation_provenance")
+    if (not isinstance(evidence, dict) or evidence.get("market_date") != str(day)
+            or evidence.get("revision") != "legulegu_daily_v1" or not evidence.get("reason")
+            or evidence.get("mode") not in ("vip_actual", "proxy")
+            or (evidence["mode"] == "vip_actual" and (
+                evidence.get("real_data_date") != str(day)
+                or not re.fullmatch(r"[0-9a-f]{64}", str(evidence.get("snapshot_sha256")))))
+            or (evidence["mode"] == "proxy" and (
+                not evidence.get("proxy_anchor_date") or date.fromisoformat(evidence["proxy_anchor_date"]) > day))):
+        raise RuntimeError(f"{product}纯估值网格缺少当日估值依据")
+    try:
+        current = signal.get("grid_current")
+        target, source, reason = valuation_transition(
+            product, current, signal.get("grid_entry_source_current"), signal.get("score"))
+        start, end = (datetime.fromisoformat(str(signal.get(k))) for k in
+                      ("signal_calculation_started_at", "signal_generated_at"))
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RuntimeError(f"{product}纯估值网格或计算时钟非法") from exc
+    action = "ADD_GRID" if target > current else "EXIT_GRID" if target < current else "HOLD"
+    if (type(signal.get("grid_target")) not in (int, float) or signal["grid_target"] != target
+            or signal.get("grid_entry_source_target") != source or signal.get("grid_action") != action
+            or signal.get("grid_transition_reason") != reason
+            or signal.get("grid_target_confirmed", True) is not True):
+        raise RuntimeError(f"{product}纯估值网格与当日分数或仓位不符")
+    if (not start.tzinfo or not end.tzinfo or not start <= end <= _validation_clock()
+            or start.astimezone(BEIJING).date() < day or type(signal.get("close_confirmed")) is not bool):
+        raise RuntimeError(f"{product}纯估值网格缺少有效的计算时钟")
+    start, end = start.astimezone(BEIJING), end.astimezone(BEIJING)
+    timing = signal.get("signal_generation_timing")
+    if signal["close_confirmed"]:
+        if (start < datetime.combine(day, time(15), BEIJING)
+                or timing not in {"close_confirmed", "retrospective_replay"}
+                or (end.date() > day and timing != "retrospective_replay")):
+            raise RuntimeError("纯估值收盘与历史回放时钟不符")
+    elif (timing != "intraday_hypothetical_if_now_close" or end.date() != day or end.time() >= time(15)):
+        raise RuntimeError("纯估值盘中时钟不符")
 
 
 def previous_exchange_session(signal_day: date) -> date:
@@ -320,6 +390,9 @@ def publication_view(signal: dict[str, Any]) -> dict[str, Any]:
     view = dict(signal)
     day = signal.get("market_date")
     if day is None or date.fromisoformat(str(day)[:10]) < EFFECTIVE_SIGNAL_DATE:
+        return view
+    if date.fromisoformat(str(day)[:10]) >= VALUATION_ONLY_FROM:
+        validate_valuation_signal(signal, signal.get("product"))
         return view
     status = signal.get("fear_data_status")
     try:
