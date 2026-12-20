@@ -279,6 +279,7 @@ def paired_signals(record, product, signal):
     anchors = state.anchors_from_record(record)
     pair = {product: signal, other: old_fixture._signal(other, anchors[other], signal["market_date"])}
     for symbol, value in pair.items():
+        bot.v14_policy.attach_core_calibration(value)
         value.setdefault("v14_opening_events", [])
         token = bot._CALENDAR_POLICY_DAY.set(value["market_date"])
         try:
@@ -652,6 +653,7 @@ def test_monthly_put_seller_transition(monkeypatch, tmp_path):
                          put_target_contract="MO2703-P-7200")
         signal = old_fixture._signal(product, anchor, day, candidate=seller() if product == "IM" else None, extra=extra)
         signal.update(v14_opening_events=[], monthly_put_plan=execution.monthly_plan(product, anchor, signal))
+        bot.v14_policy.attach_core_calibration(signal)
         signals[product] = signal
     record = store.append_confirmed_signals(before, signals)
     held = state.anchors_from_record(state.StateStore(tmp_path).load_latest())
@@ -686,7 +688,8 @@ def test_monthly_put_seller_transition(monkeypatch, tmp_path):
         if product == "IC":
             signal["v14_core_put_current_contract"] = opened["v14_core_put_contract"]
         signal.update(v14_opening_events=[short] if product == "IM" else [], monthly_put_close_event=event,
-                      v14_core_put_mark=opened["v14_core_put_entry_premium"])
+                      v14_core_put_mark=execution.monthly_core_mark(event) if plan["new"]["core"]["qty"] else None)
+        bot.v14_policy.attach_core_calibration(signal)
         signals[product] = signal
     for key, val in (("v14_route_state", "cash_wait"), ("v14_core_put_qty", 50), ("verified_total_put_delta", .9)):
         bad = deepcopy(record)
@@ -719,5 +722,68 @@ def test_monthly_put_seller_transition(monkeypatch, tmp_path):
     assert final["IM"]["verified_core_put_qty_normalized"] == 1.5
     assert final["IM"]["post_core_put_contract"] == "MO2703-P-7200"
     assert final["IM"]["v14_core_put_entry_premium"] == 300.
-    assert final["IC"]["v14_core_put_entry_premium"] == .3
+    assert final["IC"]["v14_core_put_entry_premium"] == .4  # unchanged contract, no cost reset
     assert not any(row.get("monthly_put_pending") for row in final.values())
+
+
+@pytest.mark.parametrize("product", ["IM", "IC"])
+def test_continuous_core_basis_dated_open_and_restore(product):
+    """Controlled fills never replace the official opening clock or a real ledger."""
+    day = date(2026, 12, 22)
+    previous = date(2026, 12, 21)
+    ic = product == "IC"
+    held = "510500P2703M06250" if ic else "MO2703-P-6200"
+    security = "10012284" if ic else None
+    anchor = policy.default_extension(product)
+    anchor.update(v14_core_put_entry_premium=10., v14_core_put_profit3x_eligible=True,
+                  post_core_put_contract=held, verified_core_put_qty_normalized=1.,
+                  verified_momentum_put_qty_normalized=0., verified_parent_puts=2)
+    if ic:
+        anchor.update(verified_core_put_qty=1, verified_momentum_put_qty=0,
+                      v14_core_put_contract=held, v14_core_put_security_id=security,
+                      v14_core_put_qty=1)
+    core = dict(old_qty=1., new_qty=2., old_contract=held, new_contract=held,
+                old_security_id=security, new_security_id=security, changed=True)
+    mom = dict(old_qty=0., new_qty=0., old_contract=None, new_contract=None,
+               old_security_id=None, new_security_id=None, changed=False)
+    plan = dict(product=product, signal_day=previous, execution_day=day, legs=dict(core=core, momentum=mom),
+                parent_puts=4, core_delta=.25, momentum_delta=0., core_driver="test", momentum_driver="test")
+    anchor["v14_ordinary_put_pending"] = plan
+    prices = [dict(contract=held, security_id=security, price_day=day, source="fixture", openprice=30.)]
+    result = policy.project_ordinary_open(product, anchor, plan, prices)
+    assert result["v14_core_put_entry_premium"] == 20.
+    assert anchor["v14_core_put_entry_premium"] == 10.
+    signal = dict(v14_ordinary_put_open_status="confirmed_open_research_price",
+                  v14_ordinary_put_open_plan=plan, v14_ordinary_put_open_prices=prices)
+    state._validate_core_basis_successor(product, anchor, result, signal, day)
+    with pytest.raises(RuntimeError, match="加权成本"):
+        state._validate_core_basis_successor(product, anchor, dict(result, v14_core_put_entry_premium=30.), signal, day)
+    for bad in (dict(price_day=previous), dict(openprice=True), dict(source="")):
+        with pytest.raises(RuntimeError):
+            policy.project_ordinary_open(product, anchor, plan, [dict(prices[0], **bad)])
+    plan["legs"]["core"] = dict(core, old_qty=2., new_qty=1.)
+    plan["parent_puts"] = 2
+    reduced = policy.project_ordinary_open(product, result, plan, prices)
+    assert reduced["v14_core_put_entry_premium"] == 20.
+    plan["legs"]["core"] = dict(core, new_qty=0., new_contract=None, new_security_id=None)
+    plan["parent_puts"] = 0
+    empty = policy.project_ordinary_open(product, reduced, plan, prices)
+    assert empty["v14_core_put_entry_premium"] is None and not empty["v14_core_put_profit3x_eligible"]
+    plan["legs"]["core"] = dict(core, old_qty=0., old_contract=None, old_security_id=None)
+    plan["parent_puts"] = 4
+    assert policy.project_ordinary_open(product, empty, plan, prices)["v14_core_put_entry_premium"] == 30.
+
+
+def test_continuous_core_basis_mark_and_identity():
+    import ic_im_put_execution_v1 as execution
+    day = date(2026, 12, 21)
+    old = dict(qty=2., contract="510500P2703M06250", security_id="10012284")
+    anchor = dict(v14_core_put_entry_premium=.1, v14_core_put_profit3x_eligible=True)
+    assert execution.core_basis(anchor, old, old, .3) == .1
+    assert execution.core_basis(anchor, old, dict(old, qty=4.), .3) == .2
+    assert execution.core_basis(anchor, old, dict(old, qty=1.), .3) == .1
+    assert execution.core_basis(anchor, old, dict(old, security_id="10012285"), .3) == .3
+    assert policy.profit_threshold_met(day, .3, .1)
+    assert not policy.profit_threshold_met(day, .2999, .1)
+    with pytest.raises(RuntimeError):
+        execution.core_basis({}, old, old, .3)

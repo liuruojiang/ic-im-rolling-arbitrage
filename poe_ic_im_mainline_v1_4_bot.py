@@ -700,6 +700,8 @@ GRID_POLICY_EFFECTIVE_DATE = date(2026, 9, 14)
 
 
 def grid_policy_revision(signal_day: date) -> str:
+    if signal_day >= fear_grid.VALUATION_ONLY_FROM:
+        return fear_grid.VALUATION_ONLY_REVISION
     if signal_day >= v14_policy.FIX12_EFFECTIVE_SIGNAL_DATE:
         return GRID_POLICY_REVISION
     if signal_day >= fear_grid.EFFECTIVE_SIGNAL_DATE:
@@ -712,6 +714,8 @@ def grid_policy_revision(signal_day: date) -> str:
 
 
 def grid_rule(product: str, signal_day: date) -> dict[str, float]:
+    if signal_day >= fear_grid.VALUATION_ONLY_FROM:
+        return fear_grid.valuation_rule(product)
     if signal_day >= v14_policy.FIX12_EFFECTIVE_SIGNAL_DATE:
         rule = V13_GRID_RULES[product] if product == "IC" else {"entry": .9, "exit": 1.7, "units": .5}
         return {**rule, "fear_entry": 15., "fear_exit": fear_grid.EXIT_MIN}
@@ -7136,7 +7140,7 @@ def _v14_prepare_profit_open_plan(product: str, signal: dict[str, Any], anchor: 
         return
     entry, mark = anchor.get("v14_core_put_entry_premium"), signal.get("v14_core_put_mark")
     if (entry is None or mark is None or not math.isfinite(float(mark))
-            or float(mark) < v14_policy.PROFIT_MULTIPLE * float(entry)):
+            or not v14_policy.profit_threshold_met(day, mark, entry)):
         return
     try:
         if product == "IC":
@@ -7570,12 +7574,14 @@ def _apply_v14_live_policy(
                               v14_core_put_qty=int(qty))
         _v14_prepare_lifecycle_evidence(product, signal, anchor, mo_quotes)
         mark, target_entry = _v14_option_mark(product, signal, mo_quotes)
-        # A different quote-feed snapshot must not trigger a 3x replacement
-        # on the very close which established the monthly entry premium.
+        # Bind the mark to the execution-day close, not to an averaged holding cost.
         if (str(anchor.get("monthly_put_completed_on")) == str(day)
                 and not v14_policy.retain_ic_core_pending_settlement(product, day, anchor)
                 and anchor.get("v14_core_put_profit3x_eligible")):
-            mark = anchor["v14_core_put_entry_premium"]
+            if day < put_execution.WEIGHTED_CORE_FROM:
+                mark = anchor["v14_core_put_entry_premium"]
+            elif signal.get("monthly_put_close_event"):
+                mark = put_execution.monthly_core_mark(signal["monthly_put_close_event"])
         signal["v14_core_put_mark"] = mark
         signal["v14_core_put_target_entry_premium"] = target_entry
         current_short = anchor.get("v14_short_put_contract")
@@ -8023,23 +8029,27 @@ def _build_live_trade_signal(
             current_source = fear_grid.source_for_legacy_units(
                 float(live["grid_current_units"])
             )
-        # A post-close "实时信号" query must meet the same Fear confirmation
-        # gate as the close route before it can describe a confirmed target.
-        fear_mode = (
-            "close" if market_date < today or
-            (market_date == today and _market_phase(clock) == "收盘后") else mode
-        )
-        fear_evidence = _fear_score_evidence(market_date, fear_mode)
-        if fear_grid.flexible_source(fear_evidence) and fear_evidence["fear_greed_index"] is None:
-            next_units, next_source, grid_reason = float(live["grid_current_units"]), current_source, "fear_unavailable"
+        if market_date >= fear_grid.VALUATION_ONLY_FROM:
+            next_units, next_source, grid_reason = fear_grid.valuation_transition(
+                product, live["grid_current_units"], current_source, live["score"])
         else:
-            next_units, next_source, grid_reason = fear_grid.transition(
-                product, float(live["grid_current_units"]), current_source,
-                float(live["score"]), fear_evidence["fear_greed_index"],
-                rule=grid_rule(product, market_date),
+            # A post-close "实时信号" query must meet the same Fear confirmation
+            # gate as the close route before it can describe a confirmed target.
+            fear_mode = (
+                "close" if market_date < today or
+                (market_date == today and _market_phase(clock) == "收盘后") else mode
             )
-        if _now_beijing().date() >= fear_grid.SOURCE_POLICY_DATE:
-            fear_evidence.update(_fear_reference_evidence(market_date))
+            fear_evidence = _fear_score_evidence(market_date, fear_mode)
+            if fear_grid.flexible_source(fear_evidence) and fear_evidence["fear_greed_index"] is None:
+                next_units, next_source, grid_reason = float(live["grid_current_units"]), current_source, "fear_unavailable"
+            else:
+                next_units, next_source, grid_reason = fear_grid.transition(
+                    product, float(live["grid_current_units"]), current_source,
+                    float(live["score"]), fear_evidence["fear_greed_index"],
+                    rule=grid_rule(product, market_date),
+                )
+            if _now_beijing().date() >= fear_grid.SOURCE_POLICY_DATE:
+                fear_evidence.update(_fear_reference_evidence(market_date))
         live["grid_target_units"] = next_units
         live["grid_entry_source_current"] = current_source
         live["grid_entry_source_target"] = next_source
@@ -8303,8 +8313,9 @@ def _build_live_trade_signal(
         signal["close_report_curve"] = report_curve
     if calendar_context is not None:
         calendar_context["signal"] = signal
-    if fear_evidence is not None:
-        signal.update(fear_evidence)
+    if fear_evidence is not None or market_date >= fear_grid.VALUATION_ONLY_FROM:
+        if fear_evidence is not None:
+            signal.update(fear_evidence)
         if market_date >= fear_grid.CLOSE_FALLBACK_EFFECTIVE_DATE:
             actual_generated = datetime.now(BEIJING)
             signal.update(
@@ -9146,6 +9157,8 @@ def _build_live_trade_signal(
     # Validate adopted contracts before policy/scheduler code can create any
     # new pending plan. Unconsumed listed months remain warning-only inputs.
     require_signal_calendar(product, signal)
+    if monthly_event and market_date >= put_execution.WEIGHTED_CORE_FROM:
+        signal["monthly_put_close_event"] = monthly_event
     signal = _apply_v14_live_policy(
         product,
         signal,
@@ -9213,6 +9226,7 @@ def _build_live_trade_signal(
             "policy_revision": state_council_calendar.REVISION,
             "exchange_notice_verified": False, "sources": accepted_sources}
     signal["calendar_provisional"] = False
+    v14_policy.attach_core_calibration(signal)
     grid_ok = fear_grid.publication_view(signal).get("grid_target_confirmed", True) is True
     signal["signal_complete"] = grid_ok
     signal["persistence_eligible"] = bool(signal.get("close_confirmed")) and grid_ok
@@ -9525,16 +9539,25 @@ class ICIMMainlinesBot:
                    if header_maintenance
                    else "不是你的账户持仓；**下一交易日目标**不会自动下单。\n\n")
             )
-            msg.write("网格规则：" + (FIX12_GRID_NOTE if v14_policy.fix12_active(_now_beijing().date()) else
-                      "2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按入场来源分别在估值退出线或恐慌≥50退出。此前信号保留当日规则。") + "\n\n")
-            msg.write("恐慌口径：盘中优先用当日值，尚未发布时暂用上一交易日的合格读数并注明日期。收盘确认仍须当日数据。历史补录单列实际生成时间与回放标记。\n\n")
+            grid_day = _HISTORICAL_REPLAY_DAY.get() or _now_beijing().date()
+            if mode == "close" and _HISTORICAL_REPLAY_DAY.get() is None:
+                try:
+                    grid_day = _latest_completed_exchange_day(_now_beijing())
+                except CalendarCoverageError:
+                    pass  # Report the current rule; missing calendar still blocks a live signal.
+            if grid_day >= fear_grid.VALUATION_ONLY_FROM:
+                msg.write("网格规则：" + fear_grid.VALUATION_GRID_NOTE + "\n\n")
+            else:
+                msg.write("网格规则：" + (FIX12_GRID_NOTE if v14_policy.fix12_active(_now_beijing().date()) else
+                          "2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按入场来源分别在估值退出线或恐慌≥50退出。此前信号保留当日规则。") + "\n\n")
+                msg.write("恐慌口径：盘中优先用当日值，尚未发布时暂用上一交易日的合格读数并注明日期。收盘确认仍须当日数据。历史补录单列实际生成时间与回放标记。\n\n")
             per_product_budget = _signal_product_network_budget(len(products))
             for product in products:
                 try:
                     live = build_live_signal_with_transport_retry(product, mode, per_product_budget)
                 except Exception as exc:  # noqa: BLE001 - isolate each live product.
                     fear_line = ""
-                    if _now_beijing().date() >= fear_grid.EFFECTIVE_SIGNAL_DATE:
+                    if fear_grid.EFFECTIVE_SIGNAL_DATE <= grid_day < fear_grid.VALUATION_ONLY_FROM:
                         try:
                             observed_fear = fear_grid.observed_in_batch("baifenwei",
                                 _now_beijing().date(),
@@ -9684,6 +9707,11 @@ class ICIMMainlinesBot:
                             or ordinary_status == "confirmed_open_research_price"
                             or live.get("v14_ordinary_put_plan_status") == "scheduled_t_plus_1_open"):
                         product_msg.write("期权“开盘价”按供应商当日开盘字段作纸面研究价：集合竞价无成交时，可能取其后首笔成交，低流动性合约甚至可能晚于上午；不保证是09:30价格或账户可成交价。\n\n")
+                    if (put_execution.as_day(live["market_date"]) >= put_execution.WEIGHTED_CORE_FROM
+                            and live.get("v14_core_put_profit3x_eligible")
+                            and live.get("v14_core_put_entry_premium") is not None):
+                        basis = float(live["v14_core_put_entry_premium"])
+                        product_msg.write(f"核心买Put连续持仓加权成本 {basis:.6g}，三倍兑现线 {3 * basis:.6g}。同约减仓或原量维护保留成本，增仓按新增量加权。仅收盘确认。\n\n")
                     if profit_status == "scheduled_t_plus_1_open":
                         product_msg.write(f"核心买Put三倍兑现开盘计划：{live['market_date']}收盘确认；{live['v14_profit_execution_day']}开盘卖旧合约{live['v14_profit_old_contract']}、买入预选合约{live['v14_profit_reentry_contract']}，规范化目标量{live['v14_profit_reentry_qty']:g}。此为模型计划，尚非成交。\n\n")
                     elif profit_status == "confirmed_open_research_price":
@@ -9733,7 +9761,8 @@ class ICIMMainlinesBot:
                         f"{live['momentum_units_target']:g}倍（权重 {live['momentum_next_weight']:g}） | "
                         f"{live['momentum_units_change']:+g}倍 | T收盘信号 → 下一交易日形成仓位 |\n"
                     )
-                    grid_label = ("独立网格（估值/恐慌）" if live["market_date"] >= fear_grid.EFFECTIVE_SIGNAL_DATE
+                    grid_label = ("独立网格（纯估值）" if live["market_date"] >= fear_grid.VALUATION_ONLY_FROM
+                                  else "独立网格（估值/恐慌）" if live["market_date"] >= fear_grid.EFFECTIVE_SIGNAL_DATE
                                   else "独立估值网格")
                     if grid_confirmed:
                         product_msg.write(
@@ -9757,7 +9786,13 @@ class ICIMMainlinesBot:
                         f"| Call | {live['call_current']} | {live['call_target']} | "
                         f"{ACTION_CN.get(live['call_action'], live['call_action'])} | T收盘评估 → T+1收盘 |\n\n"
                     )
-                    if live["market_date"] >= fear_grid.EFFECTIVE_SIGNAL_DATE:
+                    if live["market_date"] >= fear_grid.VALUATION_ONLY_FROM:
+                        product_msg.write("- " + live["core_calibration_text"] + "\n\n")
+                        product_msg.write("- 底仓买 Put 按连续持仓加权平均成本满三倍兑现并重买，减持不重置成本。\n\n")
+                        product_msg.write(
+                            f"- 纯估值网格：估值分 **{live['score']:.3f}**；网格来源 "
+                            f"`{live['grid_entry_source_current']}` → `{live['grid_entry_source_target']}`。\n\n")
+                    elif live["market_date"] >= fear_grid.EFFECTIVE_SIGNAL_DATE:
                         fear_basis = (
                             f"沿用上一交易日 {live.get('fear_data_date')}（当日未发布；盘中预估）"
                             if live.get("fear_data_status") == fear_grid.INTRADAY_FALLBACK_STATUS
@@ -10012,10 +10047,12 @@ class ICIMMainlinesBot:
                         "信号目标减半并于下一共同交易日执行。基础NAV含2%年化闲置现金收益"
                         "与0.1%单边换手成本；成交量/高分清仓过滤关闭。\n"
                     )
-                    msg.write("- 买Put：固定核心达到入场权利金3倍时，自2026-09-28信号日起T收盘预选合约、下一共同交易日开盘平旧买新；此前旧信号按T+1收盘旧规则。动量Put独立，不随核心兑现。\n")
+                    msg.write("- 买Put：固定核心达到成本3倍时（2026-12-21起按连续持仓加权成本），自2026-09-28信号日起T收盘预选合约、下一共同交易日开盘平旧买新；此前旧信号按T+1收盘旧规则。动量Put独立，不随核心兑现。\n")
                     msg.write("- 卖Put路由：2026-09-28及以前信号沿用原执行动量许可；自2026-09-29信号日起，固定核心处于估值0/1档、中证500价格指数MOM120非负且M+1约95%行权价Put IV严格>30%时，以q_delta05（每0.5倍核心袖初始总Delta 0.5，约合每1倍IC总Delta 0.25）切换；动量腿可为空仓，买Put两日防抖不作卖方准入条件。自2026-09-26信号日起，权利金衰减50%且新腿仍满足准入时可反复提前展期。\n")
                     msg.write("- FIX12：卖Put在途、承接ETF及恢复期货时按普通规则保护核心敞口；到期继续输出模型条件分支。\n")
-                    msg.write("- FIX12 网格：估值≤0.500或恐慌≤15入场；估值≥1.000或恐慌≥50按入场来源配对退出；网格不单独买Put。\n")
+                    msg.write("- 独立估值网格：估值≤0.5入场，≥1.0退出。网格不单独买Put。\n"
+                              if _now_beijing().date() >= fear_grid.VALUATION_ONLY_FROM else
+                              "- FIX12 网格：估值≤0.500或恐慌≤15入场；估值≥1.000或恐慌≥50按入场来源配对退出；网格不单独买Put。\n")
                     msg.write("- IC不卖Call。\n\n")
                 else:
                     msg.write("### IM 1.4\n\n")
@@ -10029,16 +10066,19 @@ class ICIMMainlinesBot:
                     msg.write(
                         f"- {im_put_policy.description(_now_beijing().date())}；约3个月，网格不配Put。\n"
                     )
-                    msg.write("- 买Put：固定核心达到入场权利金3倍时，自2026-09-28信号日起T收盘预选合约、下一共同交易日开盘平旧买新；此前旧信号按T+1收盘旧规则。动量Put独立。\n")
+                    msg.write("- 买Put：固定核心达到成本3倍时（2026-12-21起按连续持仓加权成本），自2026-09-28信号日起T收盘预选合约、下一共同交易日开盘平旧买新；此前旧信号按T+1收盘旧规则。动量Put独立。\n")
                     msg.write("- 卖Put路由：固定核心处于估值0/1档、MOM120非负且M+1约95%行权价MO Put IV严格>35%时，切换为q3（规范化1.5张）；自2026-09-26信号日起，权利金衰减60%且新腿仍满足准入时可反复提前展期。\n")
                     msg.write("- 自2026-09-26信号日起IM不再卖Call；若旧模型腿仍在，目标为买回旧Call。此前信号仍按当时规则保留。\n")
                     msg.write("- IM父规则MOM120<0时最低3张；第4张只能由估值第4档产生。\n")
                     msg.write("- FIX12：卖Put在途按普通规则买核心Put，规范化数量以实际存续卖方腿为上限；现金等待不新增核心保护。\n")
                     msg.write(
+                        "- 独立估值网格：估值≤0.9入场，≥1.7退出。网格不单独买Put。\n"
+                        if _now_beijing().date() >= fear_grid.VALUATION_ONLY_FROM else
                         "- FIX12 网格：估值≤0.90或恐慌≤15入场；估值≥1.70或恐慌≥50按入场来源配对退出；网格不单独买Put。\n"
                     )
                     msg.write("- fix6不再执行D10/IV26开仓或5%救援。\n\n")
             msg.write(
+                fear_grid.VALUATION_GRID_NOTE + "\n\n" if _now_beijing().date() >= fear_grid.VALUATION_ONLY_FROM else
                 "FIX12 自2026-12-03信号日起适用：估值或恐慌达到上述门槛时入场单个0.5倍网格；"
                 "入场时冻结来源，不叠加、不在持有中改来源。估值来源按各产品估值退出线，"
                 "恐慌来源按恐慌≥50退出；两者同时入场时任一对应退出条件触发即退出，"

@@ -111,8 +111,26 @@ def _validate_monthly_positions(product, anchor, signal, positions):
         raise RuntimeError("月度Put冻结仓位与选约日独立信号不符")
 
 
+def _validate_core_basis_successor(product, before, after, signal, day):
+    """Recompute the holding basis on journal restore, never from a later quote."""
+    plan = before.get("v14_ordinary_put_pending")
+    if signal.get("v14_ordinary_put_open_status") == "confirmed_open_research_price":
+        if (not plan or not put_execution.same_plan(plan, signal.get("v14_ordinary_put_open_plan"))
+                or put_execution.as_day(plan["execution_day"]) != day):
+            raise RuntimeError("普通Put账本开盘计划与前一交易日不符")
+        before = v14_policy.project_ordinary_open(
+            product, before, plan, signal["v14_ordinary_put_open_prices"])
+    for event in signal.get("v14_opening_events", ()):
+        if event["kind"] == "profit3x" and event["status"] == "confirmed_open_research_price":
+            before = put_execution.project_profit_open(product, before, event, day)
+    if (put_execution.monthly_legs(product, before)["core"] != put_execution.monthly_legs(product, after)["core"]
+            or before.get("v14_core_put_entry_premium") != after.get("v14_core_put_entry_premium")
+            or before.get("v14_core_put_profit3x_eligible") is not after.get("v14_core_put_profit3x_eligible")):
+        raise RuntimeError(f"{product} Put账本连续持仓数量或加权成本与开盘证据不符")
+
+
 def _validate_monthly_successor(previous, current):
-    """Recheck only the monthly transition on journal restore, without live feeds."""
+    """Recheck monthly transitions and continuous core basis without live feeds."""
     day = _as_day(current["verified_day"], "月度Put执行日")
     for product in PRODUCTS:
         before = _decode_anchor(previous["products"][product])
@@ -121,6 +139,8 @@ def _validate_monthly_successor(previous, current):
         pending = before.get("monthly_put_pending")
         event = signal.get("monthly_put_close_event")
         if pending is None:
+            if day >= put_execution.WEIGHTED_CORE_FROM:
+                _validate_core_basis_successor(product, before, after, signal, day)
             if event is not None or after.get("monthly_put_completed_on") == str(day):
                 raise RuntimeError("月度Put收盘记录缺少前一交易日锁定计划")
             continue
@@ -136,6 +156,10 @@ def _validate_monthly_successor(previous, current):
                 raise RuntimeError("月度Put开盘限额证据丢失")
             before = put_execution.project_short_open(product, before, events[0], day)
         projected = put_execution.project_monthly(product, before, event, day)
+        if (day >= put_execution.WEIGHTED_CORE_FROM and pending["plan"]["new"]["core"]["qty"]
+                and not v14_policy.retain_ic_core_pending_settlement(product, day, before)
+                and signal.get("v14_core_put_mark") != put_execution.monthly_core_mark(event)):
+            raise RuntimeError("月度Put账本估价与执行日收盘证据不符")
         if (put_execution.monthly_legs(product, after) != pending["plan"]["new"]
                 or any(after.get(k) != projected.get(k) for k in
                        ("v14_core_put_entry_premium", "v14_core_put_profit3x_eligible"))):
@@ -223,6 +247,15 @@ def _validate_record(record: dict[str, Any]) -> None:
             ):
                 units = float(anchor[units_field])
                 source = anchor.get(source_field)
+                if day >= strategy.fear_grid.VALUATION_ONLY_FROM:
+                    sig = signals.get(product, {})
+                    side = "current" if units_field == "verified_grid_units" else "target"
+                    if (str(sig.get("market_date")) != str(day)
+                            or sig.get("close_confirmed") is not True
+                            or sig.get("grid_" + side) != units
+                            or sig.get("grid_entry_source_" + side) != source
+                            or isinstance(anchor[units_field], bool)):
+                        raise RuntimeError(f"{product}纯估值网格账本与当日信号不匹配")
                 if units not in {0.0, 0.5} or source not in strategy.fear_grid.SOURCES or (units == 0.0) != (source == "none"):
                     raise RuntimeError(f"{product}账本网格仓位与入场来源不一致: {source_field}")
     if len(set(days)) != 1:
@@ -391,6 +424,8 @@ def validate_delivery_values(
     """
     if not historical_record:
         validate_v14_new_signal(signal, product, check_grid=False)
+    if signal.get("market_date"):
+        v14_policy.validate_core_calibration(signal)
     if type(signal.get("close_confirmed")) is not bool:
         raise RuntimeError(f"{product} close_confirmed必须为布尔值")
     for field in ("total_units_current", "total_units_target"):
@@ -464,7 +499,8 @@ def validate_replay_plan_evidence(signal: dict[str, Any]) -> None:
     if plan.get("creation_timing") != "retrospective_replay" or plan.get("research_scope") != "retrospective_model_plan":
         raise RuntimeError("补录普通Put计划缺少真实创建/回放身份")
     stamps = [datetime.fromisoformat(str(value)) for value in (
-        signal.get("fear_retrieved_at"), plan.get("created_at"), signal.get("signal_generated_at"))]
+        signal.get("signal_calculation_started_at" if day >= strategy.fear_grid.VALUATION_ONLY_FROM
+                   else "fear_retrieved_at"), plan.get("created_at"), signal.get("signal_generated_at"))]
     if (any(stamp.tzinfo is None for stamp in stamps)
             or not stamps[0] <= stamps[1] <= stamps[2] <= strategy.fear_grid._validation_clock()):
         raise RuntimeError("补录普通Put计划创建时间不在真实采集至完成区间内")
@@ -475,6 +511,9 @@ def validate_fear_grid_signal(
     check_grid: bool = True,
 ) -> None:
     day = _as_day(signal.get("market_date"), "网格信号日")
+    if day >= strategy.fear_grid.VALUATION_ONLY_FROM:
+        strategy.fear_grid.validate_valuation_signal(signal, product)
+        return
     strategy.fear_grid.validate_observation_clock(signal)
     if signal.get("grid_policy_revision") != strategy.grid_policy_revision(day):
         raise RuntimeError(f"{product}恐慌网格规则身份不一致")
@@ -1184,7 +1223,7 @@ def derive_next_anchors(
         if isinstance(signal_day_raw, date)
         else date.fromisoformat(str(signal_day_raw)[:10])
     )
-    if signal_day >= strategy.fear_grid.EFFECTIVE_SIGNAL_DATE:
+    if strategy.fear_grid.EFFECTIVE_SIGNAL_DATE <= signal_day < strategy.fear_grid.VALUATION_ONLY_FROM:
         shared_fields = ("fear_greed_index", "fear_data_date", "fear_data_status",
                          "fear_page_updated_at", "fear_csv_sha256",
                          "fear_intraday_policy_revision", "fear_fallback_applied",
@@ -1287,8 +1326,9 @@ def derive_next_anchors(
             if (event["plan"]["new"]["core"]["qty"]
                     and not v14_policy.retain_ic_core_pending_settlement(product, signal_day, result[product])
                     and (_option_number(signal.get("v14_core_put_mark"), "月度Put执行日核心估价")
-                         != result[product]["v14_core_put_entry_premium"] or signal.get("v14_profit_pending"))):
-                raise RuntimeError("月度Put执行日估价与成本不一致或重复触发3倍兑现")
+                         != put_execution.monthly_core_mark(event) or (
+                             signal_day < put_execution.WEIGHTED_CORE_FROM and signal.get("v14_profit_pending")))):
+                raise RuntimeError("月度Put执行日估价与收盘证据不一致或重复触发3倍兑现")
             if (event["plan"]["new"]["core"]["qty"] and
                     float(signal.get("put_target_core_qty" if product == "IC" else "core_put_target_qty_normalized") or 0) > 0
                     and any(signal.get(key) != result[product].get(key)
@@ -1337,6 +1377,11 @@ def derive_next_anchors(
                                 "v14_core_put_entry_premium", "v14_core_put_profit3x_eligible"))
                     or signal.get("core_put_target_delta") != anchor.get("verified_core_put_delta")):
                 raise RuntimeError("IC结算待证期间必须保留已核验核心Put")
+        if (signal_day >= put_execution.WEIGHTED_CORE_FROM
+                and float(signal.get("put_target_core_qty" if product == "IC" else "core_put_target_qty_normalized") or 0) > 0
+                and (signal.get("v14_core_put_entry_premium") != anchor.get("v14_core_put_entry_premium")
+                     or signal.get("v14_core_put_profit3x_eligible") is not anchor.get("v14_core_put_profit3x_eligible"))):
+            raise RuntimeError(f"{product} 核心Put连续加权成本与已核验成交不符")
         if v14_policy.fix12_active(signal_day) and signal.get("v14_profit_pending"):
             contract, security_id, quantity = v14_policy.profit_core_reference(product, anchor, signal)
             if (signal.get("v14_profit_old_contract") != contract
@@ -1354,7 +1399,7 @@ def derive_next_anchors(
                 raise RuntimeError(f"{product} 3倍兑现锁定新腿与收盘预选不符")
             entry = _option_number(anchor.get("v14_core_put_entry_premium"), f"{product} 已核验核心Put成本")
             mark = _option_number(signal.get("v14_core_put_mark"), f"{product} 已持核心Put收盘价")
-            if not anchor.get("v14_core_put_profit3x_eligible") or entry <= 0 or mark < v14_policy.PROFIT_MULTIPLE * entry:
+            if not anchor.get("v14_core_put_profit3x_eligible") or entry <= 0 or not v14_policy.profit_threshold_met(signal_day, mark, entry):
                 raise RuntimeError(f"{product} 已持核心Put未达到3倍兑现条件")
             if expected_next_day == strategy._third_friday(expected_next_day.year, expected_next_day.month):
                 raise RuntimeError(f"{product} 3倍兑现预选与次日月度收盘维护冲突")
@@ -1763,6 +1808,8 @@ class StateStore:
         return self.root / "pending_fear" / (day.isoformat() + ".json")
 
     def validate_pending_fear(self, pending, current, day):
+        if day >= strategy.fear_grid.VALUATION_ONLY_FROM:
+            raise RuntimeError("纯估值网格禁止待决补录")
         if (pending.get("schema") != "icim_pending_fear_v1" or pending.get("signal_date") != str(day)
                 or pending.get("parent_digest") != current["digest"] or pending.get("digest") != _digest(pending)
                 or set(pending.get("signals", {})) != set(PRODUCTS)
@@ -1959,6 +2006,8 @@ class StateStore:
         }
         record["digest"] = _digest(record)
         _validate_record(record)
+        if _as_day(record["verified_day"], "Put持仓日") >= put_execution.WEIGHTED_CORE_FROM:
+            _validate_monthly_successor(current, record)
         journal = self.journal_dir / f"{sequence:06d}-{record['verified_day']}.json"
         if journal.exists():
             if self.journal_deadline is not None:

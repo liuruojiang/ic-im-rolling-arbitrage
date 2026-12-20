@@ -137,7 +137,7 @@ def validate_realtime_artifact(
         raise RuntimeError(
             f"盘中信号日期不一致：期望 {clock.date()}，实际 {sorted(signal_days)}"
         )
-    if clock.date() >= strategy.fear_grid.INTRADAY_CARRY_FROM:
+    if strategy.fear_grid.INTRADAY_CARRY_FROM <= clock.date() < strategy.fear_grid.VALUATION_ONLY_FROM:
         for key in ("fear_greed_index", "fear_data_date", "fear_data_status", "fear_csv_sha256",
                     "fear_page_sha256", "fear_available_sources", "fear_selected_source",
                     "fear_cross_validation", "fear_page_updated_at", "fear_page_data_date",
@@ -238,12 +238,14 @@ def render_stored_close_report(
         ("IC动量自2026-10-08信号日起用MA105/Mom24/W1.6、Abs40>0即时恢复；Abs两日恢复防抖关闭，6%基础NAV回撤门沿单条旧新拼接路径承接。"
          if signal_day >= strategy.IC_MOMENTUM_EFFECTIVE_SIGNAL_DATE else
          "IC动量沿用MA110/Mom24/W2、Abs20；自2026-09-16信号日起Abs20恢复须连续两日均>+1%。"),
-        ("网格新版本：" + strategy.FIX12_GRID_NOTE if strategy.v14_policy.fix12_active(signal_day) else
+        ("网格新版本：" + strategy.fear_grid.VALUATION_GRID_NOTE if signal_day >= strategy.fear_grid.VALUATION_ONLY_FROM else
+         "网格新版本：" + strategy.FIX12_GRID_NOTE if strategy.v14_policy.fix12_active(signal_day) else
          "网格新版本：2026-10-08信号日起，估值或恐慌≤25入单个0.5倍网格；按冻结的入场来源分别在估值退出线或恐慌≥50退出。"
          if signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE else
          "网格版本：2026-09-15信号日起，IM恢复1.6进入/2.0退出、0.5倍，仅估值；IC保持0.5进入/1.0退出、0.5倍。此前信号保留当日规则。"),
         ("本日独立策略腿来自与前序账本绑定的收盘待决原件；网格及合计目标尚未确认。"
-         if pending else "策略字段来自已通过SHA-256日志链校验的持久账本；9圈参考在报告采集时补充，不参与信号重算。"),
+         if pending else "策略字段来自已通过SHA-256日志链校验的持久账本。"
+         if signal_day >= strategy.fear_grid.VALUATION_ONLY_FROM else "策略字段来自已通过SHA-256日志链校验的持久账本；9圈参考在报告采集时补充，不参与信号重算。"),
         "它是研究审计记录，不是账户持仓，也不会自动下单。",
         "",
         f"- 已核验日期：`{latest.get('verified_day', 'N/A')}`",
@@ -278,7 +280,12 @@ def render_stored_close_report(
             lines.append(f"- {product} 卖Put待执行：{short_pending.get('execution_day')} 开盘，"
                          f"新腿 {short_pending.get('new_contract')}，数量 {short_pending.get('new_qty')}；"
                          "候选收盘报价不是入场成本，开盘证据未齐前不启用衰减展期。")
-        if signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE:
+        if signal_day >= strategy.fear_grid.VALUATION_ONLY_FROM:
+            lines.append(f"- {product} " + signal["core_calibration_text"])
+            lines.append(f"- {product} 底仓买 Put 按连续持仓加权平均成本满三倍兑现并重买，减仓不重置成本。")
+            lines.append(f"- {product} 纯估值网格：估值分 **{signal['score']:.3f}**；"
+                         f"网格来源 `{signal['grid_entry_source_current']}` → `{signal['grid_entry_source_target']}`。")
+        elif signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE:
             lines.append(
                 f"- {product} 恐贪 {signal.get('fear_greed_index', '缺失')}"
                 f"（{signal.get('fear_data_date') or '缺失'}，"
@@ -287,7 +294,7 @@ def render_stored_close_report(
                 f"`{signal.get('grid_entry_source_target', 'N/A')}`；"
                 f"CSV SHA-256 `{signal.get('fear_csv_sha256', 'N/A')}`。"
             )
-        if signal_day >= strategy.fear_grid.EFFECTIVE_SIGNAL_DATE:
+        if strategy.fear_grid.EFFECTIVE_SIGNAL_DATE <= signal_day < strategy.fear_grid.VALUATION_ONLY_FROM:
             lines.extend(["- **百分位取数提示：" + strategy.fear_grid.source_disclosure(signal) + "**",
                           "- " + strategy.fear_grid.reference_disclosure(signal)])
         profit_detail = []
@@ -377,6 +384,7 @@ def render_stored_close_report(
                 f"时点语义：{signal.get('signal_generation_timing', '原历史记录')}。",
                 ("- **历史模型补录 retrospective_replay；不是原信号日已发布的前瞻目标。**"
                  if signal.get("signal_generation_timing") == "retrospective_replay" else ""),
+                "" if signal_day >= strategy.fear_grid.VALUATION_ONLY_FROM else
                 f"- 恐慌输入：{signal.get('fear_greed_index', 'N/A')}；真实数据日 "
                 f"{signal.get('fear_data_date', 'N/A')}；状态 {signal.get('fear_data_status', 'N/A')}；"
                 + ("**沿用上一交易日（当日未发布）**。" if signal.get('fear_fallback_applied') else "当日/原历史输入。"),
@@ -464,7 +472,7 @@ def build_artifacts(
         expected_error = f"RuntimeError: 补录 {completed_day} 尚未具备落账资格｜"
         may_publish_pending = (
             mode == "close" and completed_day == clock.date()
-            and completed_day >= strategy.fear_grid.SAME_DAY_REQUIRED_FROM
+            and strategy.fear_grid.SAME_DAY_REQUIRED_FROM <= completed_day < strategy.fear_grid.VALUATION_ONLY_FROM
             and str(latest["verified_day"]) < completed_day.isoformat()
             and str(health.get("refresh_error") or "").startswith(expected_error)
             and store.pending_fear_path(completed_day).is_file()
@@ -525,7 +533,8 @@ def build_artifacts(
                 observed=observed,
             )
         reference = (strategy.fear_grid.fetch_jiu_reference(completed_day)
-                     if datetime.now(strategy.BEIJING).date() >= strategy.fear_grid.SOURCE_POLICY_DATE else {})
+                     if completed_day < strategy.fear_grid.VALUATION_ONLY_FROM and
+                     datetime.now(strategy.BEIJING).date() >= strategy.fear_grid.SOURCE_POLICY_DATE else {})
         report_signals = {product: {**signal, **reference} for product, signal in observed.items()}
         report = render_stored_close_report({**latest, "signals": report_signals}, pending=pending)
         attachments = []
@@ -559,6 +568,7 @@ def build_artifacts(
         "ic_momentum_policy_revision": strategy.ic_momentum_policy_revision(signal_day),
         "ic_momentum_effective_signal_date": strategy.IC_MOMENTUM_EFFECTIVE_SIGNAL_DATE.isoformat(),
         "grid_release_note": (
+            strategy.fear_grid.VALUATION_GRID_NOTE if signal_day >= strategy.fear_grid.VALUATION_ONLY_FROM else
             strategy.FIX12_GRID_NOTE if strategy.v14_policy.fix12_active(signal_day) else
             "2026-10-08信号日起：估值或恐慌≤25入单个0.5倍网格，按冻结来源分别由估值退出线或恐慌≥50退出；旧日规则不回写。"
             if signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE else
@@ -587,7 +597,8 @@ def build_artifacts(
         "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
         "attachments": [str(item.get("name", "")) for item in attachments],
         "signals": _jsonable(published),
-        "jiu_reference": reference if mode != "realtime" else {},
+        **({"jiu_reference": reference if mode != "realtime" else {}}
+           if signal_day < strategy.fear_grid.VALUATION_ONLY_FROM else {}),
         "option_maintenance_notice_revision": option_maintenance_notice.REVISION,
         "option_maintenance_notices": option_maintenance_notice.reminders(
             observed, signal_day=signal_day, is_session=strategy._option_maintenance_session,
@@ -629,7 +640,9 @@ def write_failure(
         "fear_data_status": "unavailable",
         "fear_warning": "当日恐慌指数尚未取得可核验读数",
     }
-    if signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE:
+    if signal_day >= strategy.fear_grid.VALUATION_ONLY_FROM:
+        fear_observation = {}
+    elif signal_day >= strategy.v14_policy.FEAR_GRID_EFFECTIVE_SIGNAL_DATE:
         if clock.date() >= strategy.fear_grid.SOURCE_POLICY_DATE:
             fear_observation.update(strategy.fear_grid.fetch_jiu_reference(signal_day))
         try:

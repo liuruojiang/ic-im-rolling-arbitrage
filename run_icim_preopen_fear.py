@@ -36,6 +36,8 @@ def collect(*, now, fetch=fear.fetch_score):
             return dict(receipt, status="outside_preopen_window")
         signal_day = fear.previous_exchange_session(start.date())
         receipt["signal_date"] = signal_day.isoformat()
+        if signal_day >= fear.VALUATION_ONLY_FROM:
+            return dict(receipt, status="valuation_only_no_observation")
         observation = fetch(signal_day, "close")
         receipt["observation"] = observation
         finished = now().astimezone(BEIJING)
@@ -210,7 +212,7 @@ def main() -> int:
             os.fsync(stream.fileno())
         if result["status"] != "request_accepted_not_confirmed":
             return 2
-    return 0 if receipt["status"] in {"available", "non_trading_day", "outside_preopen_window"} else 2
+    return 0 if receipt["status"] in {"available", "non_trading_day", "outside_preopen_window", "valuation_only_no_observation"} else 2
 
 
 if __name__ == "__main__":
