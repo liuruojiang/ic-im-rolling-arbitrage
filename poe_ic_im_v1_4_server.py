@@ -248,6 +248,8 @@ class LedgerCoordinator:
                     if self.store.recover_committed_successor(latest, next_day) is not None:
                         self.last_refresh_error = None
                         return True
+                if (strategy.fear_grid.SAME_DAY_REQUIRED_FROM <= next_day < strategy.fear_grid.VALUATION_ONLY_FROM
+                        and next_day < clock.date()):
                     if not self.store.pending_fear_path(next_day).is_file():
                         raise RuntimeError(f"{next_day}缺少信号日原收盘待决原件，暂停跨日续接")
                     deadline = strategy.fear_grid.next_open_cutoff(next_day)
@@ -282,7 +284,7 @@ class LedgerCoordinator:
                               if signal.get("diagnostic_only") or signal.get("signal_complete") is False
                               or signal.get("persistence_eligible") is False]
                 if unresolved:
-                    if (same_day_close and next_day >= strategy.fear_grid.SAME_DAY_REQUIRED_FROM
+                    if (same_day_close and strategy.fear_grid.SAME_DAY_REQUIRED_FROM <= next_day < strategy.fear_grid.VALUATION_ONLY_FROM
                             and all(s.get("grid_transition_reason") == "fear_unavailable" for s in observed.values())):
                         self.store.save_pending_fear(latest, next_day, observed)
                     raise RuntimeError(f"补录 {next_day} 尚未具备落账资格｜" + "；".join(unresolved))

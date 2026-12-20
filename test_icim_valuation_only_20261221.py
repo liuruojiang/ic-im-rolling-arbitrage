@@ -63,6 +63,40 @@ def test_grid_consumer(monkeypatch, close):
             state.validate_fear_grid_signal({**s, **update}, "IM")
 
 
+@pytest.mark.parametrize("stamp,allowed", [
+    ("2026-12-21T15:00:00+08:00", True), ("2026-12-21T07:30:00.999999Z", True),
+    ("2026-12-21T14:59:59+08:00", False), ("2026-12-21T15:30:01+08:00", False),
+    ("2026-12-21T15:20:00", False), ("2026-12-22T15:00:00+08:00", False), (None, False),
+])
+def test_verified_vip_clock(monkeypatch, stamp, allowed):
+    monkeypatch.setattr(grid, "_validation_clock", lambda: datetime(2026, 12, 22, 16, tzinfo=grid.BEIJING))
+    s = snapshot(True)
+    evidence = s["valuation_provenance"]
+    evidence.update(mode="vip_actual", real_data_date=str(DAY), snapshot_sha256="a"*64)
+    if stamp is not None:
+        evidence["fetched_at"] = stamp
+    if allowed:
+        assert grid.publication_view(s) == s
+    else:
+        with pytest.raises(RuntimeError):
+            grid.publication_view(s)
+    with pytest.raises(RuntimeError):
+        grid.publication_view({**snapshot(False), "valuation_provenance": evidence})
+
+
+def test_rejected_vip_is_only_a_proxy(monkeypatch):
+    monkeypatch.setattr(grid, "_validation_clock", lambda: datetime(2026, 12, 22, 16, tzinfo=grid.BEIJING))
+    s = snapshot(False)
+    s["valuation_provenance"].update(real_data_date="2026-12-22", reason="VIP数据日期与信号日不一致")
+    assert grid.publication_view(s) == s
+    for change in (dict(proxy_anchor_date="2026-08-13"), dict(reason="  "),
+                   dict(snapshot_sha256="a"*64), dict(fetched_at="2026-12-21T15:00:00+08:00")):
+        with pytest.raises(RuntimeError):
+            grid.publication_view({**s, "valuation_provenance": {**s["valuation_provenance"], **change}})
+    with pytest.raises(RuntimeError):
+        grid.publication_view({**s, "signal_calculation_started_at": "2026-12-21T12:00:00+08:00"})
+
+
 def test_grid_failure_receipt_has_no_legacy_dependency(monkeypatch, tmp_path):
     def blocked(*args, **kwargs):
         pytest.fail("legacy request after grid cutover")

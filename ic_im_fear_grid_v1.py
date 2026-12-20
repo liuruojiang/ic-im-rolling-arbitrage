@@ -125,13 +125,16 @@ def validate_valuation_signal(signal: dict[str, Any], product: str) -> None:
         raise RuntimeError(f"{product}纯估值网格规则或字段错误")
     evidence = signal.get("valuation_provenance")
     if (not isinstance(evidence, dict) or evidence.get("market_date") != str(day)
-            or evidence.get("revision") != "legulegu_daily_v1" or not evidence.get("reason")
+            or evidence.get("revision") != "legulegu_daily_v1"
+            or not isinstance(evidence.get("reason"), str) or not evidence["reason"].strip()
             or evidence.get("mode") not in ("vip_actual", "proxy")
             or (evidence["mode"] == "vip_actual" and (
                 evidence.get("real_data_date") != str(day)
-                or not re.fullmatch(r"[0-9a-f]{64}", str(evidence.get("snapshot_sha256")))))
+                or not isinstance(evidence.get("snapshot_sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", evidence["snapshot_sha256"])))
             or (evidence["mode"] == "proxy" and (
-                not evidence.get("proxy_anchor_date") or date.fromisoformat(evidence["proxy_anchor_date"]) > day))):
+                evidence.get("proxy_anchor_date") != "2026-08-14"
+                or {"snapshot_sha256", "fetched_at"} & evidence.keys()))):
         raise RuntimeError(f"{product}纯估值网格缺少当日估值依据")
     try:
         current = signal.get("grid_current")
@@ -151,13 +154,24 @@ def validate_valuation_signal(signal: dict[str, Any], product: str) -> None:
             or start.astimezone(BEIJING).date() < day or type(signal.get("close_confirmed")) is not bool):
         raise RuntimeError(f"{product}纯估值网格缺少有效的计算时钟")
     start, end = start.astimezone(BEIJING), end.astimezone(BEIJING)
+    if evidence["mode"] == "vip_actual":
+        try:
+            fetched = datetime.fromisoformat(evidence["fetched_at"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("VIP估值缺少抓取时点") from exc
+        # The producer serializes the calculation clock to seconds, the snapshot to microseconds.
+        if (not signal["close_confirmed"] or fetched.utcoffset() is None
+                or fetched < datetime.combine(day, time(15), BEIJING)
+                or fetched.replace(microsecond=0) > start):
+            raise RuntimeError("VIP估值必须在收盘后且不晚于信号计算时点")
     timing = signal.get("signal_generation_timing")
     if signal["close_confirmed"]:
         if (start < datetime.combine(day, time(15), BEIJING)
                 or timing not in {"close_confirmed", "retrospective_replay"}
                 or (end.date() > day and timing != "retrospective_replay")):
             raise RuntimeError("纯估值收盘与历史回放时钟不符")
-    elif (timing != "intraday_hypothetical_if_now_close" or end.date() != day or end.time() >= time(15)):
+    elif (timing != "intraday_hypothetical_if_now_close"
+          or not all(_continuous_session(t, day) for t in (start, end))):
         raise RuntimeError("纯估值盘中时钟不符")
 
 
