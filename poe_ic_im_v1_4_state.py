@@ -166,6 +166,25 @@ def _validate_monthly_successor(previous, current):
             raise RuntimeError("月度Put账本持仓或入场成本与执行证据不符")
 
 
+def _require_dated_valuation_write(day: date, signal, written: datetime) -> None:
+    """Do not turn a prior session into a timely close. Use actual calculation clocks."""
+    if day < strategy.fear_grid.VALUATION_ONLY_FROM:
+        return
+    if written.utcoffset() is None:
+        raise RuntimeError("纯估值收盘写入需带时区")
+    today = written.astimezone(strategy.BEIJING).date()
+    if day == today:
+        return
+    start, end = (datetime.fromisoformat(str(signal[k])) for k in
+                  ("signal_calculation_started_at", "signal_generated_at"))
+    if (day > today or signal.get("signal_generation_timing") != "retrospective_replay"
+            or signal.get("close_confirmed") is not True or signal.get("persistence_eligible") is not True
+            or signal.get("signal_complete") is not True or start.utcoffset() is None or end.utcoffset() is None
+            or not start <= end <= written or start.astimezone(strategy.BEIJING).date() != today
+            or end.astimezone(strategy.BEIJING).date() != today):
+        raise RuntimeError("跨日纯估值仅允许本次真实生成的完整历史模型回放")
+
+
 def _validate_record(record: dict[str, Any]) -> None:
     if int(record.get("schema_version", -1)) != SCHEMA_VERSION:
         raise RuntimeError("Poe账本schema_version不受支持")
@@ -194,6 +213,7 @@ def _validate_record(record: dict[str, Any]) -> None:
                     and signal.get("signal_generated_at") is not None):
                 generated = datetime.fromisoformat(str(signal["signal_generated_at"]))
                 written = datetime.fromisoformat(str(record.get("updated_at")))
+                _require_dated_valuation_write(_as_day(signal["market_date"], "账本信号日"), signal, written)
                 checked = strategy.fear_grid._validation_clock()
                 if (generated.tzinfo is None or written.tzinfo is None
                         or not generated <= written <= checked):
@@ -1941,7 +1961,9 @@ class StateStore:
             if existing["previous_digest"] != current["digest"] or existing["verified_day"] != str(day):
                 raise RuntimeError("待恢复原事务父哈希或日期冲突")
             written = datetime.fromisoformat(existing["updated_at"])
-            if (written.utcoffset() is None or (written >= strategy.fear_grid.next_open_cutoff(day)
+            if day >= strategy.fear_grid.VALUATION_ONLY_FROM:
+                _validate_monthly_successor(current, existing)
+            elif (written.utcoffset() is None or (written >= strategy.fear_grid.next_open_cutoff(day)
                     and not all(s.get("grid_decision_status") == strategy.fear_grid.EXPIRED_PREOPEN
                                 for s in existing["signals"].values()))):
                 raise RuntimeError("待恢复事务未能证明在开盘前已完成网格决策")
@@ -1962,6 +1984,9 @@ class StateStore:
     def _append_locked(self, current: dict[str, Any], signals: dict[str, dict[str, Any]]) -> dict[str, Any]:
         for product, signal in signals.items():
             day = _as_day(signal["market_date"], "网格信号日")
+            if day >= strategy.fear_grid.VALUATION_ONLY_FROM:
+                _require_dated_valuation_write(day, signal, datetime.now(strategy.BEIJING))
+                continue
             if day < strategy.fear_grid.SAME_DAY_REQUIRED_FROM:
                 continue
             status = signal.get("grid_decision_status")
