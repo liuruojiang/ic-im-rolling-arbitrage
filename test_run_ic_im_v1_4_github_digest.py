@@ -242,7 +242,11 @@ def test_fix9_attachment_explains_original_identity_only_plan_without_rewriting_
     assert '"v14_ordinary_put_plan_status": "scheduled_t_plus_1_open"' in report
 
 
-def test_parameter_copy_matches_half_unit_grid(monkeypatch):
+@pytest.mark.parametrize("day, valuation_only", [
+    (date(2026, 12, 20), False),
+    (date(2026, 12, 21), True),
+])
+def test_parameter_copy_matches_half_unit_grid(monkeypatch, day, valuation_only):
     chunks: list[str] = []
 
     class Capture:
@@ -255,11 +259,22 @@ def test_parameter_copy_matches_half_unit_grid(monkeypatch):
             yield Message()
 
     monkeypatch.setattr(strategy, "poe", Capture())
+    clock = datetime(day.year, day.month, day.day, 10, tzinfo=strategy.BEIJING)
+    monkeypatch.setattr(strategy, "_now_beijing", lambda: clock)
     strategy.ICIMMainlinesBot()._handle_params(("IC", "IM"))
     text = "".join(chunks)
     assert "0或0.5倍独立网格" in text
-    assert "IC 1.4" in text and "估值≤0.500或恐慌≤15" in text
-    assert "IM 1.4" in text and "估值≤0.90或恐慌≤15" in text
+    assert "IC 1.4" in text and "IM 1.4" in text
+    ic, im = text.split("### IM 1.4")
+    if valuation_only:
+        assert "估值≤0.5入场，≥1.0退出" in ic
+        assert "估值≤0.9入场，≥1.7退出" in im
+        assert "收盘确认，下一交易日开盘执行" in text
+        assert "恐慌" not in text
+    else:
+        assert "估值≤0.500或恐慌≤15" in ic
+        assert "估值≤0.90或恐慌≤15" in im
+        assert "独立估值网格" not in text
     assert "连续2日低于0.85关闭" in text
     assert "3倍" in text
     assert "IV严格>30%" in text
