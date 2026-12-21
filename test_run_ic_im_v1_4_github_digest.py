@@ -363,3 +363,35 @@ def test_failure_without_query_still_binds_explicit_missing_diagnostic(monkeypat
     text = (tmp_path / payload["diagnostic_report_file"]).read_text(encoding="utf-8")
     assert payload["diagnostic_report_mode"] == "realtime"
     assert "本次失败前未取得可保存的逐腿查询诊断" in text
+
+
+def test_realtime_monthly_lock_matches_previous_decision(monkeypatch):
+    # Exercise the actual calendar and plan validators with isolated market inputs.
+    monkeypatch.setattr(digest.state_module, "validate_delivery_values", lambda *a, **k: None)
+    monkeypatch.setattr(digest.state_module, "validate_im_put_execution_evidence", lambda *a: None)
+    previous, today = date(2026, 12, 18), date(2026, 12, 21)
+    ledger = dict(verified_day=str(previous), sequence=61, digest="a" * 64, products={})
+    signals = {}
+    for product, code, sid, qty in (("IC", "510500P2703M06250", "10012284", 14),
+                                    ("IM", "MO2703-P-6200", None, 1.5)):
+        legs = dict(core=dict(contract=code, security_id=sid, qty=qty),
+                    momentum=dict(contract=None, security_id=None, qty=0))
+        plan = dict(product=product, decision=previous, execution=today, old=legs,
+                    new=copy.deepcopy(legs), revision="monthly_put_next_close_20261218_v1")
+        ledger["products"][product] = dict(monthly_put_pending=dict(plan=digest._jsonable(plan)))
+        signals[product] = dict(product=product, state_anchor_day=previous, market_date=today,
+                                market_phase="盘中", close_confirmed=False, monthly_put_locked=plan)
+    def validate(observed):
+        digest.validate_realtime_artifact(clock=datetime(2026, 12, 21, 10, 19, tzinfo=strategy.BEIJING),
+                                          completed_day=previous, before=ledger, after=ledger, observed=observed)
+
+    validate(signals)
+    for product, key, value in (("IC", "security_id", "10012099"), ("IM", "contract", "MO2703-P-5900"),
+                                ("IC", "qty", 99), ("IM", "qty", 99.)):
+        bad = copy.deepcopy(signals)
+        bad[product]["monthly_put_locked"]["new"]["core"][key] = value
+        with pytest.raises(RuntimeError, match="前一收盘账本"):
+            validate(bad)
+    del signals["IM"]["monthly_put_locked"]
+    with pytest.raises(RuntimeError, match="月度Put"):
+        validate(signals)

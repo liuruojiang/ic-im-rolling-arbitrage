@@ -18,6 +18,7 @@ PREVIOUS = date(2026, 12, 18)
 def snapshot(close):
     tm = "15:30" if close else "14:16"
     return dict(product="IM", market_date=DAY, close_confirmed=close, score=.9,
+                signal_complete=True, persistence_eligible=close,
                 grid_current=0., grid_target=.5, grid_action="ADD_GRID",
                 grid_entry_source_current="none", grid_entry_source_target="valuation_only",
                 grid_transition_reason="enter_valuation_only",

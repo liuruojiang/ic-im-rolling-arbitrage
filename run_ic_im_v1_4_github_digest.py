@@ -148,6 +148,15 @@ def validate_realtime_artifact(
     for product in PRODUCTS:
         signal = observed[product]
         state_module.validate_delivery_values(signal, product, require_complete=False)
+        if clock.date() >= strategy.put_execution.MONTHLY_FROM:
+            try:
+                option_maintenance_notice.validate_monthly(product, signal, strategy._option_maintenance_session)
+                pending = before["products"][product].get("monthly_put_pending")
+                expected = pending["plan"] if pending is not None else None
+            except (KeyError, AttributeError, TypeError, ValueError) as exc:
+                raise RuntimeError(f"{product}盘中月度Put证据非法：{exc}") from exc
+            if _jsonable(signal.get("monthly_put_locked")) != _jsonable(expected):
+                raise RuntimeError(f"{product}盘中月度Put与前一收盘账本锁定计划不符")
         if bool(signal.get("close_confirmed")):
             raise RuntimeError(f"{product}盘中信号被错误标记为收盘确认")
         if str(signal.get("product")) != product:

@@ -274,6 +274,16 @@ def repair_record(day, product, **changes):
     return record
 
 
+def complete_quantities(signal):
+    # The pre-cutover test builder omits these producer fields.
+    current, target = .5 * signal["momentum_current_weight"], .5 * signal["momentum_next_weight"]
+    signal.update(momentum_units_current=current, momentum_units_target=target,
+                  momentum_units_change=target - current)
+    if signal["product"] == "IC":
+        signal.update(put_current_total_qty=signal["put_current_core_qty"] + signal["put_current_momentum_qty"],
+                      put_current_grid_qty=0, put_target_grid_qty=0)
+
+
 def paired_signals(record, product, signal):
     other = "IM" if product == "IC" else "IC"
     anchors = state.anchors_from_record(record)
@@ -385,17 +395,31 @@ def test_ic_missing_settlement_freezes_only_core_and_blocks_a_forged_resize(monk
                            v14_core_put_contract="510500P2702M07500", verified_core_put_delta=.25,
                            post_put_contract="510500P2702M07400")
     record["products"]["IM"].update(post_put_contract="MO2703-P-7200", post_core_put_contract="MO2703-P-7200")
+    # A post-cutover parent is a dated, complete pair, never an empty seed.
+    previous = day - timedelta(days=1)
+    record.update(sequence=1, updated_at="2026-12-22T18:00:00+08:00")
+    monkeypatch.setattr(bot.fear_grid, "_validation_clock",
+                        lambda: datetime(2026, 12, 23, 19, tzinfo=bot.BEIJING))
+    for leg, held in record["products"].items():
+        prior = old_fixture._signal(leg, state._decode_anchor(held), previous)
+        prior.update(signal_complete=True, persistence_eligible=True, signal_generated_at="2026-12-22T17:00:00+08:00")
+        complete_quantities(prior)
+        bot.v14_policy.attach_core_calibration(prior)
+        record["signals"][leg] = state._jsonable(prior)
     record["digest"] = state._digest(record)
     anchor = state.anchors_from_record(record)["IC"]
     close = old_fixture._signal("IC", anchor, day, momentum=True, extra=dict(
         put_target_core_qty=0, put_target_total_qty=3, core_put_target_delta=0.,
         total_put_target_delta=.125, v14_core_put_qty=0, v14_core_put_mark=1.3,
     ))
+    close["v14_core_put_current_contract"] = anchor["v14_core_put_contract"]
     assert close["v14_settlement_pending"] is True
     assert close["put_target_core_qty"] == 14
     assert close["v14_ordinary_put_pending"]["legs"]["momentum"]["changed"] is True
     assert close["v14_ordinary_put_pending"]["legs"]["core"]["changed"] is False
     pair = paired_signals(record, "IC", close)
+    for signal in pair.values():
+        complete_quantities(signal)
     assert state.derive_next_anchors(record, pair)["IC"]["v14_core_put_qty"] == 14
     forged = deepcopy(pair)
     forged["IC"]["v14_core_put_entry_premium"] = 1.
@@ -664,7 +688,7 @@ def test_monthly_put_seller_transition(monkeypatch, tmp_path):
     assert plan["monthly_cap_open_qty"] == 1.5
     assert {r["contract"] for r in plan["required_quotes"]} == {"MO2703-P-7100", "IM2703", "MO2701-P-6500"}
     short = dict(kind="short_put", plan=plan, status="confirmed_open_research_price",
-                 prices=[dict(**r, price_day=next_day, openprice=90., source="controlled")
+                 prices=[dict(**r, price_day=next_day, openprice=90., source="中金所官方")
                          for r in plan["required_quotes"]])
     with pytest.raises(RuntimeError):
         execution.project_short_open("IM", held["IM"], dict(short, prices=short["prices"][:-1]), next_day)
@@ -681,13 +705,16 @@ def test_monthly_put_seller_transition(monkeypatch, tmp_path):
     for product, anchor in held.items():
         plan = anchor["monthly_put_pending"]["plan"]
         event = dict(phase="close", plan=plan, prices=[
-            dict(contract=c, security_id=i, day=str(next_day), source="controlled", close=.3 if product == "IC" else 300.)
+            dict(contract=c, security_id=i, day=str(next_day), source="上交所行情接口" if product == "IC" else "中金所官方日行情", close=.3 if product == "IC" else 300.)
             for c, i in execution.monthly_symbols(plan)])
         opened = execution.project_monthly(product, anchor, event, next_day)
         signal = old_fixture._signal(product, opened, next_day)
+        complete_quantities(signal)
         if product == "IC":
             signal["v14_core_put_current_contract"] = opened["v14_core_put_contract"]
-        signal.update(v14_opening_events=[short] if product == "IM" else [], monthly_put_close_event=event,
+        monkeypatch.setattr(bot.fear_grid, "_validation_clock", lambda: Clock.now(bot.BEIJING))
+        signal.update(signal_generated_at="2026-12-21T17:30:00+08:00",
+                      signal_complete=True, persistence_eligible=True, v14_opening_events=[short] if product == "IM" else [], monthly_put_close_event=event,
                       v14_core_put_mark=execution.monthly_core_mark(event) if plan["new"]["core"]["qty"] else None)
         bot.v14_policy.attach_core_calibration(signal)
         signals[product] = signal
@@ -749,7 +776,7 @@ def test_continuous_core_basis_dated_open_and_restore(product):
     plan = dict(product=product, signal_day=previous, execution_day=day, legs=dict(core=core, momentum=mom),
                 parent_puts=4, core_delta=.25, momentum_delta=0., core_driver="test", momentum_driver="test")
     anchor["v14_ordinary_put_pending"] = plan
-    prices = [dict(contract=held, security_id=security, price_day=day, source="fixture", openprice=30.)]
+    prices = [dict(contract=held, security_id=security, price_day=day, source="Sina:dated_open" if ic else "中金所官方", openprice=30.)]
     result = policy.project_ordinary_open(product, anchor, plan, prices)
     assert result["v14_core_put_entry_premium"] == 20.
     assert anchor["v14_core_put_entry_premium"] == 10.

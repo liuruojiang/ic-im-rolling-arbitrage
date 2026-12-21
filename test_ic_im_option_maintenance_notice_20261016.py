@@ -228,14 +228,14 @@ def test_monthly_close_lock_and_execution_evidence(product):
     anchor["monthly_put_pending"] = dict(plan=plan, positions=pos)
     assert "执行前保留原仓" in notice.reminder(product, dict(market_date=e, monthly_put_locked=plan))
     event = dict(plan=plan, phase="close", prices=[
-        dict(day=str(e), contract=c, security_id=i, source="fixture", close=3.5) for c, i in pe.monthly_symbols(plan)])
+        dict(day=str(e), contract=c, security_id=i, source="上交所行情接口" if product == "IC" else "中金所官方日行情", close=3.5) for c, i in pe.monthly_symbols(plan)])
     with pytest.raises(RuntimeError):
         strategy._v14_monthly_close_event(product, plan, e, datetime(2026, 12, 21, 14, 15), {})
     for bad in [dict(event, phase="open"), dict(event, prices=event["prices"][:-1]),
                 dict(event, prices=event["prices"]*2), dict(event, plan=dict(plan, execution=str(d)))]:
         with pytest.raises(RuntimeError):
             pe.project_monthly(product, anchor, bad, e)
-    for patch in (dict(close=0.), dict(day=str(d)), dict(source=""), dict(contract="wrong")):
+    for patch in (dict(close=0.), dict(day=str(d)), dict(source=""), dict(source="settlement"), dict(source="估价"), dict(source="中金所官方" if product == "IC" else "Sina"), dict(contract="wrong")):
         bad = deepcopy(event)
         bad["prices"][0].update(patch)
         with pytest.raises(RuntimeError):
@@ -247,6 +247,16 @@ def test_monthly_close_lock_and_execution_evidence(product):
     assert result["v14_core_put_entry_premium"] == 3.5 and anchor["v14_core_put_entry_premium"] == 1.
     assert pe.monthly_legs(product, result) == plan["new"] and "monthly_put_pending" not in result
     assert "模型换仓" in notice.reminder(product, dict(market_date=e, close_confirmed=True, monthly_put_close_event=event))
+    for index in range(len(event["prices"])):
+        for bad_source in ("settlement", "unknown", "Sina" if product == "IM" else "中金所官方"):
+            rows = list(event["prices"])
+            rows[index] = dict(rows[index], source=bad_source)
+            broken = dict(event, prices=rows)
+            with pytest.raises(RuntimeError):
+                pe.project_monthly(product, anchor, broken, e)
+            with pytest.raises(ValueError):
+                notice.validate_monthly(product, dict(market_date=e, close_confirmed=True,
+                    monthly_put_close_event=broken), lambda day: day.weekday() < 5)
 
     empty = deepcopy(anchor)
     for leg in ("core", "momentum"):
@@ -357,7 +367,7 @@ def test_seller_cap_open_checks_row_before_converting(attack):
     row.update(volume=0 if attack == "no_print" else 1,
                pricing_basis="live_bid_ask_mid_estimate_zero_volume" if attack == "estimated" else "source_last_quote")
     frame = pd.DataFrame([row, row] if attack == "duplicate" else [row])
-    frame.attrs.update(source="fixture", source_date=day)
+    frame.attrs.update(source="中金所官方", source_date=day)
     args = ("IM", plan, day, datetime(2026, 12, 21, 14, 15, tzinfo=strategy.BEIJING), {"MO": frame})
     if attack == "ok":
         assert strategy._v14_committed_open_prices(*args)[0]["openprice"] == 100.
