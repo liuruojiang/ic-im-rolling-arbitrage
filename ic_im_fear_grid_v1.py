@@ -116,13 +116,26 @@ def valuation_transition(product: str, current: float, source: str, score: float
 def validate_valuation_signal(signal: dict[str, Any], product: str) -> None:
     """Validate a post-cutover signal independently of legacy data feeds."""
     day = date.fromisoformat(str(signal["market_date"])[:10])
-    if (day < VALUATION_ONLY_FROM or signal.get("product") != product
+    if (day < VALUATION_ONLY_FROM or product not in ("IC", "IM") or signal.get("product") != product
             or signal.get("grid_policy_revision") != VALUATION_ONLY_REVISION
             or signal.get("grid_policy") != valuation_rule(product)
             or any(type(v) not in (int, float) for v in signal["grid_policy"].values())
-            or any(k.startswith(("fear_", "jiu_", "grid_decision_")) or k == "grid_pending_digest"
-                   for k in signal)):
+            or any(k.startswith(("fear_", "jiu_", "pending_fear_", "grid_decision_", "grid_pending_",
+                                 "reference_grid_", "reference_total_units_", "grid_unconfirmed_")) for k in signal)):
         raise RuntimeError(f"{product}纯估值网格规则或字段错误")
+    # A missing list is normal. Explicit null/false or another empty container
+    # cannot stand in for the producer's list of missing components.
+    missing = signal.get("incomplete_components", [])
+    if (signal.get("signal_complete") is not True
+            or signal.get("persistence_eligible") is not signal.get("close_confirmed")
+            or signal.get("total_units_target_confirmed", True) is not True
+            or signal.get("signal_completeness", "complete") != "complete"
+            or not isinstance(missing, list) or missing
+            or signal.get("diagnostic_only", False) is not False
+            or signal.get("calendar_provisional", False) is not False
+            or signal.get("v14_action") == "HOLD_FAIL_CLOSED"
+            or signal.get("input_evidence_status", "complete") != "complete"):
+        raise RuntimeError(f"{product}纯估值信号或期货合计目标未完整确认")
     evidence = signal.get("valuation_provenance")
     if (not isinstance(evidence, dict) or evidence.get("market_date") != str(day)
             or evidence.get("revision") != "legulegu_daily_v1"
@@ -397,6 +410,19 @@ def validate_close_fallback(
             "signal_generation_timing"
         ) != "retrospective_replay":
             raise RuntimeError("恐慌收盘沿用补录必须保留真实生成时间及retrospective_replay标记")
+
+
+def finalize_signal_completeness(signal: dict[str, Any]) -> None:
+    """Set the producer's final flags only after the grid decision validates."""
+    if date.fromisoformat(str(signal["market_date"])[:10]) >= VALUATION_ONLY_FROM:
+        if "signal_complete" in signal or "persistence_eligible" in signal:
+            raise RuntimeError("纯估值信号已有完整性标记，禁止重新确认")
+        flags = dict(signal_complete=True, persistence_eligible=signal.get("close_confirmed"))
+        validate_valuation_signal({**signal, **flags}, signal["product"])
+        signal.update(flags)
+        return
+    grid_ok = publication_view(signal).get("grid_target_confirmed", True) is True
+    signal.update(signal_complete=grid_ok, persistence_eligible=bool(signal.get("close_confirmed")) and grid_ok)
 
 
 def publication_view(signal: dict[str, Any]) -> dict[str, Any]:

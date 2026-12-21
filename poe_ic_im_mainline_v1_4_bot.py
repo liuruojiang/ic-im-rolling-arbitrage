@@ -20,6 +20,7 @@ session aggregate positions.  It never creates orders or claims live authority.
 import base64
 import calendar as month_calendar
 import contextvars
+import csv
 import hashlib
 import io
 import json
@@ -1468,6 +1469,23 @@ def _cffex_month_archive(month: pd.Timestamp) -> bytes:
     return _CFFEX_MONTH_CACHE[key]
 
 
+def _read_cffex_quote_csv(text: str, day: date) -> pd.DataFrame:
+    """Check headers before pandas can disambiguate duplicate names with .1."""
+    stream = io.StringIO(text)
+    if day >= option_maintenance_notice.PRICE_EVIDENCE_FROM:
+        if "\x00" in text:
+            raise RuntimeError("中金所行情CSV含空字符")
+        header = next((row for row in csv.reader(stream, strict=True) if any(cell.strip() for cell in row)), [])
+        names = [cell.strip().lstrip("\ufeff").strip().casefold() for cell in header if cell.strip()]
+        if not names or len(names) != len(set(names)):
+            raise RuntimeError("中金所行情CSV表头缺失或重复")
+        stream.seek(0)
+    frame = pd.read_csv(stream, low_memory=False)
+    if day >= option_maintenance_notice.PRICE_EVIDENCE_FROM and not isinstance(frame.index, pd.RangeIndex):
+        raise RuntimeError("中金所行情CSV字段与表头错位")
+    return frame
+
+
 def _cffex_historical_quote_frame(
     product: str, day: date, clock: datetime
 ) -> pd.DataFrame:
@@ -1509,7 +1527,7 @@ def _cffex_historical_quote_frame_impl(
                     if not matches and attempt == 0:
                         continue  # One bounded refresh; never use the stale body.
                     raise RuntimeError(f"中金所月度行情包缺少唯一日文件 {member_name}")
-                daily = pd.read_csv(io.BytesIO(archive.read(matches[0])), encoding="gbk", low_memory=False)
+                daily = _read_cffex_quote_csv(archive.read(matches[0]).decode("gbk"), day)
             break
         except zipfile.BadZipFile as exc:
             _CFFEX_MONTH_CACHE.pop(key, None)
@@ -1623,6 +1641,16 @@ def fetch_cffex_daily_marks(
     return frame.set_index(["date", "contract"])
 
 
+def _parse_quote_number(value: Any) -> float:
+    """Accept decimal feed values without Python-specific forms such as 1_2."""
+    if (isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (float, int, np.integer, np.floating, str))
+            or isinstance(value, str) and not re.fullmatch(
+                r"[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?", value.strip())):
+        raise ValueError("行情数值格式无效")
+    return float(value)
+
+
 def fetch_sina_option_closes(security_id: str) -> pd.Series:
     url = (
         "https://stock.finance.sina.com.cn/futures/api/jsonp_v2.php//"
@@ -1657,7 +1685,7 @@ def fetch_sina_option_closes(security_id: str) -> pd.Series:
             raise RuntimeError(f"上交所期权 {security_id} 历史行情日期重复")
         if isinstance(item["c"], bool):
             raise RuntimeError(f"上交所期权 {security_id} 历史收盘价无效")
-        value = float(item["c"])
+        value = _parse_quote_number(item["c"])
         if not math.isfinite(value) or value <= 0:
             raise RuntimeError(f"上交所期权 {security_id} 历史收盘价无效")
         points[stamp] = value
@@ -1694,7 +1722,7 @@ def fetch_eastmoney_option_closes(security_id: str) -> pd.Series:
         if len(fields) < 3:
             raise RuntimeError(f"东方财富期权 {security_id} 历史行情字段不足")
         stamp = pd.Timestamp(fields[0])
-        close = float(fields[2])
+        close = _parse_quote_number(fields[2])
         if stamp in points:
             raise RuntimeError(f"东方财富期权 {security_id} 历史行情日期重复")
         if not np.isfinite(close) or close <= 0:
@@ -1767,7 +1795,7 @@ def fetch_option_dated_open(security_id: str, day: date) -> tuple[float, str]:
             raise RuntimeError("新浪缺少指定交易日期开盘记录")
         if any(isinstance(item.get("o"), (bool, np.bool_)) for item in rows):
             raise RuntimeError("新浪指定交易日期开盘价不能为布尔值")
-        openings = {float(item["o"]) for item in rows}
+        openings = {_parse_quote_number(item["o"]) for item in rows}
         if len(openings) != 1:
             raise RuntimeError("新浪同日开盘记录相互冲突")
         opening = openings.pop()
@@ -1795,7 +1823,7 @@ def fetch_option_dated_open(security_id: str, day: date) -> tuple[float, str]:
         matches = [fields for fields in rows if fields and adjusted_put_migration.day(fields[0]) == day]
         if len(matches) != 1 or len(matches[0]) < 3:
             raise RuntimeError("东方财富指定交易日期开盘记录不唯一")
-        opening = float(matches[0][1])
+        opening = _parse_quote_number(matches[0][1])
         if not math.isfinite(opening) or opening <= 0:
             raise RuntimeError("东方财富指定交易日期缺少正开盘价")
         return opening, "Eastmoney:dated_open"
@@ -3841,10 +3869,15 @@ def _fetch_cffex_official_quotes(product: str, clock: datetime) -> pd.DataFrame:
     )
     if header_index is None:
         raise RuntimeError(f"中金所 {product} 延时行情缺少CSV表头")
-    frame = pd.read_csv(io.StringIO("\n".join(lines[header_index:])))
+    frame = _read_cffex_quote_csv("\n".join(lines[header_index:]), stamp.date())
     if "instrument" not in frame or frame.empty:
         raise RuntimeError(f"中金所 {product} 延时行情为空")
     frame["instrument"] = frame["instrument"].astype(str).str.strip()
+    if stamp.date() >= option_maintenance_notice.PRICE_EVIDENCE_FROM and "openprice" in frame:
+        # Do not turn a raw true into 1.0. Only a leg requiring this open must wait.
+        boolean = frame["openprice"].map(lambda x: isinstance(x, (bool, np.bool_)))
+        if boolean.any():
+            frame["openprice"] = frame["openprice"].astype(object).mask(boolean)
     frame = _numeric_frame(frame)
     frame["source_date"] = stamp.date()
     frame["source_time"] = stamp.strftime("%H:%M:%S")
@@ -4323,9 +4356,9 @@ def verify_sina_option_open(
         stamp = datetime.strptime(fields[32], "%Y-%m-%d %H:%M:%S").replace(
             tzinfo=BEIJING
         )
-        strike = float(fields[7])
-        openprice = float(fields[9])
-        vendor_open = float(expected_open)
+        strike = _parse_quote_number(fields[7])
+        openprice = _parse_quote_number(fields[9])
+        vendor_open = _parse_quote_number(expected_open)
     except (TypeError, ValueError) as exc:
         raise RuntimeError(f"新浪MO开盘复核 {contract} 字段非法") from exc
     if (not math.isclose(strike, float(match.group(3)), abs_tol=1e-9)
@@ -4605,6 +4638,10 @@ def fetch_sse_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str]
     )
     observed_at = _iv_observation_clock(_now_beijing())
     rows = sse_identity.validate_chain_rows(payload, f"{yy}{month}")
+    # The identity parser has already checked the six-field layout.
+    for raw in payload["list"]:
+        _parse_quote_number(raw[1])
+        _parse_quote_number(raw[4])
     columns = ["contract", "last", "chg_rate", "pre_settle", "strike", "security_id"]
     frame = _numeric_frame(pd.DataFrame(rows, columns=columns), skip=("contract", "security_id"))
     reference_day = _OPTION_CHAIN_REFERENCE_DAY.get() or adjusted_put_migration.day(payload.get("date"))
@@ -4710,7 +4747,7 @@ def fetch_sina_510500_chain(expiry_ym: str) -> tuple[pd.DataFrame, dict[str, str
             strike = float(split_strikes[security_id]) if split_strikes is not None else float(fields[7])
             # CON_OP [2] is the latest trade; [3] is the current ask.
             # Last may legitimately be outside a subsequently changed spread.
-            last = float(fields[2])
+            last = _parse_quote_number(fields[2])
             observed = datetime.strptime(fields[32], "%Y-%m-%d %H:%M:%S")
         except (TypeError, ValueError) as exc:
             raise RuntimeError("新浪510500 Put详情含无效价格或时间戳") from exc
@@ -5018,7 +5055,8 @@ def fetch_sse_existing_put_historical_quote(
     _require_official_exchange_calendar(terms.expiry, "IC历史Put到期核验")
     if terms.expiry != _fourth_wednesday(terms.expiry.year, terms.expiry.month):
         raise RuntimeError("IC历史Put主表到期日与官方交易日历不一致")
-    closes = fetch_option_closes(security_id)
+    closes = (fetch_option_closes(security_id, required_day=day)
+              if day >= option_maintenance_notice.PRICE_EVIDENCE_FROM else fetch_option_closes(security_id))
     stamp = pd.Timestamp(day)
     if stamp not in closes.index:
         raise RuntimeError(f"上交所期权 {contract} 历史日线缺少 {day} 收盘")
@@ -5026,7 +5064,7 @@ def fetch_sse_existing_put_historical_quote(
     try:
         if isinstance(value, (bool, np.bool_, pd.Series)):
             raise ValueError("ambiguous or boolean price")
-        price = float(value)
+        price = _parse_quote_number(value)
         if not math.isfinite(price) or price < 0:
             raise ValueError("nonfinite or negative price")
     except (ValueError, TypeError, OverflowError) as exc:
@@ -6996,6 +7034,43 @@ def _v14_ic_core_overlay(signal: dict[str, Any], anchor: dict[str, Any]) -> None
         )
 
 
+def _positive_open_number(value: Any, label: str) -> float:
+    """Validate before conversion, including raw numeric strings from MO feeds."""
+    try:
+        number = _parse_quote_number(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError(f"{label}开盘行情数值无效") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise RuntimeError(f"{label}开盘行情数值必须为有限正数")
+    return number
+
+
+def _checked_cffex_open(chain: pd.DataFrame, contract: str, day: date, clock: datetime,
+                        *, option: bool) -> tuple[float, str]:
+    """Require a dated, traded row, independently of any usable close estimate."""
+    source = chain.attrs.get("source")
+    allowed = {"中金所官方", "中金所官方日行情", "东方财富"}
+    if not option:
+        allowed.add("新浪财经")
+    if (not isinstance(source, str) or source not in allowed
+            or str(chain.attrs.get("source_date")) != str(day)
+            or "instrument" not in chain or chain["instrument"].eq(contract).sum() != 1):
+        raise RuntimeError(f"{contract} 开盘行情合约、来源或交易日不符")
+    row = _quote_row(chain, contract)
+    expected_basis = "official_close" if source == "中金所官方日行情" else "source_last_quote"
+    if (row is None or str(row.get("source_date")) != str(day)
+            or row.get("source", source) != source
+            or row.get("pricing_basis", None if option else expected_basis) != expected_basis):
+        raise RuntimeError(f"{contract} 开盘报价错日、来源冲突或为估算价")
+    if not _positive_open_number(row.get("volume"), f"{contract}成交量").is_integer():
+        raise RuntimeError(f"{contract} 成交量不是整数")
+    price = _positive_open_number(row.get("openprice"), f"{contract}开盘价")
+    if option and source == "东方财富":
+        verify_sina_option_open(contract, day, price, clock)
+        source = "东方财富（新浪逐合约开盘价复核）"
+    return price, source
+
+
 def _v14_prepare_lifecycle_evidence(product: str, signal: dict[str, Any], anchor: dict[str, Any], quotes: pd.DataFrame | None) -> None:
     """Describe model-signal scope without treating broker activity as an input."""
     route = anchor.get("v14_route_state", "future")
@@ -7059,24 +7134,32 @@ def _v14_prepare_lifecycle_evidence(product: str, signal: dict[str, Any], anchor
         else:
             if quotes is None:
                 raise RuntimeError("IM 次日开盘兑现缺少 MO 期权链")
-            old_row = _quote_row(quotes, old_contract)
-            new_row = _quote_row(quotes, new_contract)
-            if old_row is None or new_row is None:
-                raise RuntimeError("IM 三倍兑现旧/新合约未在执行日挂牌链中同时找到")
-            if "openprice" not in old_row or "openprice" not in new_row:
-                raise RuntimeError("IM 三倍兑现旧/新合约缺少指定日开盘价，禁止使用收盘价代替")
-            try:
-                old_open, new_open = float(old_row["openprice"]), float(new_row["openprice"])
-            except (TypeError, ValueError) as exc:
-                raise RuntimeError("IM 三倍兑现旧/新合约指定日开盘价无效") from exc
-            if not all(math.isfinite(value) and value > 0 for value in (old_open, new_open)):
-                raise RuntimeError("三倍兑现任一腿缺少执行日正开盘价，禁止回填收盘或昨收")
-            old_source = new_source = str(quotes.attrs.get("source", "MO_dated_open"))
-            if old_source == "东方财富":
-                observed_clock = _now_beijing()
-                verify_sina_option_open(old_contract, day, old_open, observed_clock)
-                verify_sina_option_open(new_contract, day, new_open, observed_clock)
-                old_source = new_source = "东方财富（新浪逐合约开盘价复核）"
+            if day >= option_maintenance_notice.PRICE_EVIDENCE_FROM:
+                clock = _now_beijing()
+                old_open, old_source = _checked_cffex_open(quotes, old_contract, day, clock, option=True)
+                if new_contract == old_contract:
+                    new_open, new_source = old_open, old_source
+                else:
+                    new_open, new_source = _checked_cffex_open(quotes, new_contract, day, clock, option=True)
+            else:
+                old_row = _quote_row(quotes, old_contract)
+                new_row = _quote_row(quotes, new_contract)
+                if old_row is None or new_row is None:
+                    raise RuntimeError("IM 三倍兑现旧/新合约未在执行日挂牌链中同时找到")
+                if "openprice" not in old_row or "openprice" not in new_row:
+                    raise RuntimeError("IM 三倍兑现旧/新合约缺少指定日开盘价，禁止使用收盘价代替")
+                try:
+                    old_open, new_open = float(old_row["openprice"]), float(new_row["openprice"])
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError("IM 三倍兑现旧/新合约指定日开盘价无效") from exc
+                if not all(math.isfinite(value) and value > 0 for value in (old_open, new_open)):
+                    raise RuntimeError("三倍兑现任一腿缺少执行日正开盘价，禁止回填收盘或昨收")
+                old_source = new_source = str(quotes.attrs.get("source", "MO_dated_open"))
+                if old_source == "东方财富":
+                    observed_clock = _now_beijing()
+                    verify_sina_option_open(old_contract, day, old_open, observed_clock)
+                    verify_sina_option_open(new_contract, day, new_open, observed_clock)
+                    old_source = new_source = "东方财富（新浪逐合约开盘价复核）"
             if not math.isclose(float(signal.get("core_put_target_qty_normalized", 0.0)), planned_qty, abs_tol=1e-12):
                 raise RuntimeError("IM 次日风险目标量与T收盘预选量不同，禁止伪称同一开盘成交")
             signal.update(core_put_target_contract=new_contract, put_target_contract=new_contract,
@@ -7214,6 +7297,10 @@ def _v14_ordinary_open_evidence(
                 seen.add(key)
                 if product == "IC":
                     price, source = fetch_option_dated_open(str(security_id), market_date)
+                    if market_date >= option_maintenance_notice.PRICE_EVIDENCE_FROM:
+                        price = _positive_open_number(price, contract)
+                elif market_date >= option_maintenance_notice.PRICE_EVIDENCE_FROM:
+                    price, source = _checked_cffex_open(chain, contract, market_date, clock, option=True)
                 else:
                     row = _quote_row(chain, contract)
                     if row is None or "openprice" not in row:
@@ -7224,9 +7311,12 @@ def _v14_ordinary_open_evidence(
                 if product == "IM" and source == "东方财富":
                     verify_sina_option_open(contract, market_date, price, clock)
                     source = "东方财富（新浪逐合约开盘价复核）"
-                prices.append({"contract": contract, "security_id": security_id,
-                               "openprice": float(price), "source": source,
-                               "price_day": market_date})
+                fill = dict(contract=contract, security_id=security_id, openprice=float(price),
+                            source=source, price_day=market_date)
+                if (market_date >= option_maintenance_notice.PRICE_EVIDENCE_FROM
+                        and not option_maintenance_notice.valid_open_evidence(fill, market_date)):
+                    raise RuntimeError(f"{contract} 普通Put开盘价或来源不符")
+                prices.append(fill)
     except expiry_evidence.ExpiryEvidenceConflict:
         raise
     except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as exc:
@@ -7293,9 +7383,10 @@ def _v14_monthly_close_event(product, plan, day, clock, quote_cache):
             day == clock.date() and _market_phase(clock) != "收盘后"):
         raise RuntimeError("月度Put尚未到指定收盘")
     def positive(value, label):
-        if isinstance(value, (bool, np.bool_)) or value is None:
-            raise RuntimeError(f"月度Put{label}无效")
-        number = float(value)
+        try:
+            number = _parse_quote_number(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError(f"月度Put{label}无效") from exc
         if not math.isfinite(number) or number <= 0:
             raise RuntimeError(f"月度Put{label}无效")
         return number
@@ -7696,11 +7787,23 @@ def _v14_committed_open_prices(product: str, plan: dict[str, Any], day: date,
         security = required.get("security_id")
         if kind == "option" and product == "IC":
             price, source = fetch_option_dated_open(str(security), day)
+            if day >= option_maintenance_notice.PRICE_EVIDENCE_FROM:
+                price = _positive_open_number(price, contract)
         else:
             key = product if kind == "future" else "MO"
             if key not in quote_cache:
                 quote_cache[key] = fetch_cffex_quotes(key, clock)
             chain = quote_cache[key]
+            if day >= option_maintenance_notice.PRICE_EVIDENCE_FROM:
+                try:
+                    price, source = _checked_cffex_open(chain, contract, day, clock, option=key == "MO")
+                except RuntimeError as exc:
+                    if "monthly_cap_open_qty" in plan:
+                        raise RuntimeError(f"月度Put卖方同步限额开盘报价非法：{exc}") from exc
+                    raise
+                prices.append(dict(contract=contract, security_id=security, kind=kind,
+                                   price_day=day, openprice=price, source=source))
+                continue
             if put_execution.as_day(chain.attrs.get("source_date")) != day:
                 raise RuntimeError(f"{contract} opening chain is not dated {day}")
             row = _quote_row(chain, contract)
@@ -9227,9 +9330,7 @@ def _build_live_trade_signal(
             "exchange_notice_verified": False, "sources": accepted_sources}
     signal["calendar_provisional"] = False
     v14_policy.attach_core_calibration(signal)
-    grid_ok = fear_grid.publication_view(signal).get("grid_target_confirmed", True) is True
-    signal["signal_complete"] = grid_ok
-    signal["persistence_eligible"] = bool(signal.get("close_confirmed")) and grid_ok
+    fear_grid.finalize_signal_completeness(signal)
     signal["calendar_coverage_warning"] = "；".join(
         dict.fromkeys(note for note in (_calendar_coverage_warning(market_date), calendar_note) if note)
     ) or None

@@ -11,6 +11,7 @@ from copy import deepcopy
 from datetime import date
 from typing import Any
 
+import ic_im_option_maintenance_notice as maintenance
 import ic_im_put_execution_v1 as put_execution
 
 
@@ -430,9 +431,7 @@ def project_ordinary_open(product: str, anchor: dict[str, Any], plan: dict[str, 
         for row in prices or ():
             key = row["contract"], row.get("security_id")
             value = row["openprice"]
-            if (key in confirmed or not isinstance(row.get("source"), str) or not row["source"].strip()
-                    or str(row.get("price_day")) != str(execution_day) or isinstance(value, bool)
-                    or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0):
+            if key in confirmed or not maintenance.valid_open_evidence(row, execution_day):
                 raise RuntimeError("普通Put开盘价格缺失、重复、无来源或错日")
             confirmed[key] = value
         if set(confirmed) != required:

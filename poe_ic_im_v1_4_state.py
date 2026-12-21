@@ -170,6 +170,9 @@ def _require_dated_valuation_write(day: date, signal, written: datetime) -> None
     """Do not turn a prior session into a timely close. Use actual calculation clocks."""
     if day < strategy.fear_grid.VALUATION_ONLY_FROM:
         return
+    if (signal.get("close_confirmed") is not True or signal.get("persistence_eligible") is not True
+            or signal.get("signal_complete") is not True):
+        raise RuntimeError("纯估值收盘写入缺少完整双腿确认或持久化资格")
     if written.utcoffset() is None:
         raise RuntimeError("纯估值收盘写入需带时区")
     today = written.astimezone(strategy.BEIJING).date()
@@ -178,8 +181,7 @@ def _require_dated_valuation_write(day: date, signal, written: datetime) -> None
     start, end = (datetime.fromisoformat(str(signal[k])) for k in
                   ("signal_calculation_started_at", "signal_generated_at"))
     if (day > today or signal.get("signal_generation_timing") != "retrospective_replay"
-            or signal.get("close_confirmed") is not True or signal.get("persistence_eligible") is not True
-            or signal.get("signal_complete") is not True or start.utcoffset() is None or end.utcoffset() is None
+            or start.utcoffset() is None or end.utcoffset() is None
             or not start <= end <= written or start.astimezone(strategy.BEIJING).date() != today
             or end.astimezone(strategy.BEIJING).date() != today):
         raise RuntimeError("跨日纯估值仅允许本次真实生成的完整历史模型回放")
@@ -202,6 +204,12 @@ def _validate_record(record: dict[str, Any]) -> None:
     if not expected or expected != actual:
         raise RuntimeError("Poe账本SHA-256校验失败")
     signals = record.get("signals", {})
+    if _as_day(record.get("verified_day"), "账本日") >= put_execution.WEIGHTED_CORE_FROM:
+        if (not sequence or not isinstance(signals, dict) or set(signals) != set(PRODUCTS)
+                or any(not isinstance(signals[p], dict) or signals[p].get("product") != p
+                       or str(signals[p].get("market_date")) != str(record["verified_day"])
+                       or not signals[p].get("signal_generated_at") for p in PRODUCTS)):
+            raise RuntimeError("新版账本缺少前序记录或当日 IC/IM 双腿收盘信号")
     if signals:
         if not isinstance(signals, dict) or set(signals) != set(PRODUCTS):
             raise RuntimeError("Poe账本信号必须同时包含IC和IM")
@@ -428,6 +436,41 @@ def require_persistence_eligible(
         require_confirmed_grid_target(signal, product)
 
 
+def _validate_current_quantities(signal: dict[str, Any], product: str) -> None:
+    """Reconcile the complete producer table on both append and historical replay."""
+    def quantity(field: str, *, signed: bool = False) -> float:
+        value = _option_number(signal.get(field), f"{product} {field}")
+        if not signed and value < 0:
+            raise RuntimeError(f"{product} {field}不能为负数")
+        return value
+
+    def reconcile(field: str, expected: float, *, signed: bool = False) -> None:
+        if not math.isclose(quantity(field, signed=signed), expected, rel_tol=1e-9, abs_tol=1e-9):
+            raise RuntimeError(f"{product} {field}与分项数量不一致")
+
+    # Target exposure is bound to the new route by validate_core_calibration.
+    # The current route can differ and is checked after projecting due opens.
+    if quantity("core_units_current") not in (0., .5):
+        raise RuntimeError(f"{product} core_units_current超出核心仓位范围")
+    for when, weight in (("current", "momentum_current_weight"), ("target", "momentum_next_weight")):
+        momentum = f"momentum_units_{when}"
+        if quantity(momentum) != .5 * quantity(weight):
+            raise RuntimeError(f"{product} {momentum}与动量权重不一致")
+        reconcile(f"total_units_{when}",
+                  quantity(f"core_units_{when}") + quantity(momentum) + quantity(f"grid_{when}"))
+        if product == "IC":
+            if quantity(f"put_{when}_grid_qty") != 0:
+                raise RuntimeError("IC网格不得带Put数量")
+            reconcile(f"put_{when}_total_qty",
+                      quantity(f"put_{when}_core_qty") + quantity(f"put_{when}_momentum_qty"))
+        else:
+            reconcile(f"total_put_{when}_qty_normalized",
+                      quantity(f"core_put_{when}_qty_normalized") + quantity(f"momentum_put_{when}_qty_normalized"))
+    for sleeve in ("total", "momentum"):
+        reconcile(f"{sleeve}_units_change",
+                  quantity(f"{sleeve}_units_target") - quantity(f"{sleeve}_units_current"), signed=True)
+
+
 def validate_delivery_values(
     signal: dict[str, Any], product: str, *, historical_record: bool = False,
     require_complete: bool = True,
@@ -448,16 +491,17 @@ def validate_delivery_values(
         v14_policy.validate_core_calibration(signal)
     if type(signal.get("close_confirmed")) is not bool:
         raise RuntimeError(f"{product} close_confirmed必须为布尔值")
-    for field in ("total_units_current", "total_units_target"):
-        if field in signal:
-            value = signal[field]
-            if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
-                raise RuntimeError(f"{product} {field}必须为数值")
-            if _finite_float(value, f"{product} {field}") < 0.0:
-                raise RuntimeError(f"{product} {field}不能为负数")
-    # Frozen older records can be sparse. From the published policy date,
-    # delivery and ledger writes share the same option boundary checks.
     day = signal.get("market_date")
+    if day is not None and _as_day(day, "数量信号日") >= put_execution.WEIGHTED_CORE_FROM:
+        if signal["close_confirmed"] and any(
+                signal.get(field) is not None for field in ("monthly_put_locked", "monthly_put_reference")):
+            raise RuntimeError(f"{product}收盘信号混入月度Put盘中标记")
+        _validate_current_quantities(signal, product)
+    else:
+        # Frozen older records can be sparse.
+        for field in ("total_units_current", "total_units_target"):
+            if field in signal and _option_number(signal[field], f"{product} {field}") < 0.0:
+                raise RuntimeError(f"{product} {field}不能为负数")
     option = signal.get("iv_monitor_evidence")
     if (product == "IC" and signal["close_confirmed"] and day is not None
             and isinstance(option, dict) and option.get("source") == "上交所行情接口"):
@@ -909,6 +953,10 @@ def bootstrap_record() -> dict[str, Any]:
 
 def anchors_from_record(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
     _validate_record(record)
+    return _anchors_from_validated_record(record)
+
+
+def _anchors_from_validated_record(record):
     anchors = {
         product: _decode_anchor(deepcopy(record["products"][product]))
         for product in PRODUCTS
@@ -1226,14 +1274,17 @@ def validate_short_cost_transition(product: str, projected: dict[str, Any],
 def derive_next_anchors(
     current: dict[str, Any], signals: dict[str, dict[str, Any]]
 ) -> dict[str, dict[str, Any]]:
-    _validate_record(current)
+    return _derive_from_validated_parent(current, signals, anchors_from_record(current))
+
+
+def _derive_from_validated_parent(current, signals, current_anchors):
+    """Replay one adjacent pair; callers have already verified the parent's bytes and schema."""
     if set(signals) != set(PRODUCTS):
         raise RuntimeError("只有IC/IM均完整成功，才允许推进统一审计账本")
     for product in PRODUCTS:
         # Keep marker rejection early, but validate the actual session and
         # contract/opening/source evidence before reporting a grid-only defect.
         require_persistence_eligible(signals[product], product, check_grid=False)
-    current_anchors = anchors_from_record(current)
     signal_days = {signal.get("market_date") for signal in signals.values()}
     if len(signal_days) != 1:
         raise RuntimeError("IC/IM收盘信号日期不一致")
@@ -1357,6 +1408,27 @@ def derive_next_anchors(
         elif event is not None:
             raise RuntimeError("月度Put收盘事件缺少前日锁定计划")
         anchor = result[product]
+        if signal_day >= put_execution.WEIGHTED_CORE_FROM:
+            # Match apply_policy's route before any new close decision. A
+            # pending entry/exit can legitimately have a different target.
+            route = anchor["v14_route_state"]
+            expected_core = .5 if route in {"future", "recovery_future"} else 0.
+            if signal["core_units_current"] != expected_core:
+                raise RuntimeError(f"{product} core_units_current与开盘后已核验路线不一致")
+        if product == "IC" and signal_day >= put_execution.WEIGHTED_CORE_FROM:
+            # The independently held core and momentum may have different strikes.
+            # Validate current legs after fills, before today's unfilled targets.
+            held = strategy._ic_current_quantity_breakdown(anchor)
+            for sleeve, key, identity in (
+                ("core", "v14_core_put_current_contract", "v14_core_put_contract"),
+                ("momentum", "put_current_contract", "post_put_contract"),
+            ):
+                if (_option_number(signal.get(f"put_current_{sleeve}_qty"), "IC现仓数量") != held[sleeve]
+                        or (held[sleeve] and signal.get(key) != anchor.get(identity))):
+                    raise RuntimeError(f"IC当前{sleeve} Put现仓与成交后的账本不一致")
+            if ("put_current_total_qty" in signal
+                    and _option_number(signal["put_current_total_qty"], "IC现仓合计") != held["total"]):
+                raise RuntimeError("IC当前Put现仓合计与成交后的账本不一致")
         if decision:
             monthly_expected = put_execution.monthly_plan(product, anchor, signal)
             if any(signal.get(k) != anchor.get(k)
@@ -1443,7 +1515,8 @@ def derive_next_anchors(
         allowed = {0.0, 0.25, 0.5, 1.0} if product == "IC" else {0.0, 0.5, 1.0}
         if current_weight not in allowed or next_weight not in allowed:
             raise RuntimeError(f"{product}动量权重超出离散合法域")
-        if current_weight != float(anchor["verified_next_momentum_weight"]):
+        carried = current_anchors[product] if signal_day >= put_execution.WEIGHTED_CORE_FROM else anchor
+        if current_weight != float(carried["verified_next_momentum_weight"]):
             raise RuntimeError(f"{product}当前动量权重不等于前日下一执行权重")
         current_grid = _finite_float(signal.get("grid_current"), f"{product}当前网格")
         target_grid = _finite_float(signal.get("grid_target"), f"{product}目标网格")
@@ -1454,10 +1527,10 @@ def derive_next_anchors(
                 raise RuntimeError(f"{product}网格参数版本不匹配")
             if target_grid not in {0.0, 0.5}:
                 raise RuntimeError(f"{product}新网格目标不得超过0.5倍")
-        if current_grid != float(anchor["verified_next_grid_units"]):
+        if current_grid != float(carried["verified_next_grid_units"]):
             raise RuntimeError(f"{product}当前网格不等于前日下一执行网格")
         if signal_day >= strategy.fear_grid.EFFECTIVE_SIGNAL_DATE:
-            expected_source = anchor.get("verified_next_grid_entry_source")
+            expected_source = carried.get("verified_next_grid_entry_source")
             if expected_source is None:
                 if previous_day >= strategy.fear_grid.EFFECTIVE_SIGNAL_DATE:
                     raise RuntimeError(f"{product}前一新版网格来源缺失")
@@ -1740,6 +1813,18 @@ def derive_next_anchors(
     return result
 
 
+def _validate_committed_successor(previous, current):
+    """Read and both crash-recovery paths must accept exactly the same journal transition."""
+    day = _as_day(current["verified_day"], "账本日")
+    if day >= put_execution.MONTHLY_FROM:
+        _validate_monthly_successor(previous, current)
+    if day >= put_execution.WEIGHTED_CORE_FROM:
+        projected = _derive_from_validated_parent(previous, current["signals"], _anchors_from_validated_record(previous))
+        # Compare serialized types too. Python equates True with 1 and False with 0.
+        if _canonical_payload({"products": projected}) != _canonical_payload({"products": current["products"]}):
+            raise RuntimeError("原事务持仓与其已保存的信号不一致")
+
+
 class StateStore:
     def __init__(self, root: str | os.PathLike[str] | None = None, *,
                  journal_deadline: datetime | None = None) -> None:
@@ -1904,6 +1989,10 @@ class StateStore:
         return self.append_confirmed_signals(current, signals)
 
     def load_latest(self) -> dict[str, Any]:
+        return self._read_chain()
+
+    def _read_chain(self, selected_sequence=None):
+        selected = None
         try:
             record = json.loads(self.latest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -1921,11 +2010,17 @@ class StateStore:
             if previous_day is not None and item_day != strategy._roll_forward_exchange_day(previous_day + timedelta(days=1)):
                 raise RuntimeError(f"Poe账本序号 {sequence} 未逐交易日推进")
             if previous_item is not None and item_day >= put_execution.MONTHLY_FROM:
-                _validate_monthly_successor(previous_item, item)
+                _validate_committed_successor(previous_item, item)
+            if sequence == selected_sequence:
+                selected = item
             previous_item = item
             previous_day = item_day
         if previous_digest != record["digest"]:
             raise RuntimeError("latest.json未指向审计日志链的最新序号")
+        if selected_sequence is not None:
+            if selected is None:
+                raise RuntimeError(f"Poe账本序号 {selected_sequence} 超出当前日志范围")
+            return selected
         return record
 
     def _load_sequence_record(self, sequence: int) -> dict[str, Any]:
@@ -1942,10 +2037,9 @@ class StateStore:
         return record
 
     def load_sequence(self, sequence: int) -> dict[str, Any]:
-        latest = self.load_latest()
-        if sequence < 0 or sequence > int(latest["sequence"]):
-            raise RuntimeError(f"Poe账本序号 {sequence} 超出当前日志范围")
-        return self._load_sequence_record(sequence)
+        if type(sequence) is not int:
+            raise RuntimeError("Poe账本序号必须为整数")
+        return self._read_chain(sequence)
 
     def recover_committed_successor(self, current, day):
         """Finish the head update for an existing hash-bound append after a crash."""
@@ -1962,12 +2056,12 @@ class StateStore:
                 raise RuntimeError("待恢复原事务父哈希或日期冲突")
             written = datetime.fromisoformat(existing["updated_at"])
             if day >= strategy.fear_grid.VALUATION_ONLY_FROM:
-                _validate_monthly_successor(current, existing)
+                _validate_committed_successor(head, existing)
             elif (written.utcoffset() is None or (written >= strategy.fear_grid.next_open_cutoff(day)
                     and not all(s.get("grid_decision_status") == strategy.fear_grid.EXPIRED_PREOPEN
                                 for s in existing["signals"].values()))):
                 raise RuntimeError("待恢复事务未能证明在开盘前已完成网格决策")
-            if _jsonable(derive_next_anchors(current, existing["signals"])) != existing["products"]:
+            elif _jsonable(derive_next_anchors(head, existing["signals"])) != existing["products"]:
                 raise RuntimeError("原事务持仓与其已保存的信号不一致")
             self._atomic_write(self.latest_path, existing)
             return existing
@@ -2049,8 +2143,9 @@ class StateStore:
             # happened before latest.json was atomically replaced.
             # Validate the recovered day's policy too: its journal may have
             # been written by an obsolete producer before the process restart.
-            recovered_anchors = derive_next_anchors(current, existing.get("signals", {}))
-            if _jsonable(recovered_anchors) != existing.get("products"):
+            if _as_day(existing["verified_day"], "账本日") >= put_execution.WEIGHTED_CORE_FROM:
+                _validate_committed_successor(current, existing)
+            elif _jsonable(derive_next_anchors(current, existing.get("signals", {}))) != existing.get("products"):
                 raise RuntimeError("恢复journal的持仓与其信号推导不一致，拒绝更新账本head")
             self._atomic_write(self.latest_path, existing)
             return existing

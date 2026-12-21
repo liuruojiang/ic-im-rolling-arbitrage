@@ -41,6 +41,55 @@ def _valid_maintenance_day(execution: date, is_session: Callable[[date], bool] |
 
 
 MONTHLY_FROM = date(2026, 12, 18)
+PRICE_EVIDENCE_FROM = date(2026, 12, 21)
+
+# Labels produced by the dated quote readers. A daily-series fallback must
+# identify both the chain used for identity and the series used for pricing.
+_IC_CHAINS = frozenset((
+    "上交所行情接口", "新浪财经期权详报价（上交所回退）",
+    "新浪财经期权详报价（收盘合约身份与上交所验证）",
+))
+_IC_DAILY = frozenset(("Sina", "Eastmoney"))
+_CLOSE_SOURCES = {
+    "IC": _IC_CHAINS | _IC_DAILY | {
+        f"{chain}核验身份、{series}日收盘" for chain in _IC_CHAINS for series in _IC_DAILY
+    },
+    "IM": frozenset(("中金所官方日行情", "中金所官方", "东方财富")),
+}
+_OPEN_SOURCES = {
+    "510500": frozenset(("Sina:dated_open", "Eastmoney:dated_open")),
+    "MO": frozenset(("中金所官方", "中金所官方日行情", "东方财富（新浪逐合约开盘价复核）")),
+    "future": frozenset(("中金所官方", "中金所官方日行情", "东方财富", "新浪财经")),
+}
+
+
+def valid_open_evidence(row, day):
+    """Validate the serialized print, in addition to native raw-row checks."""
+    code = row.get("contract")
+    if not isinstance(code, str) or type(row.get("openprice")) not in (int, float):
+        return False
+    if row.get("kind", "option") == "future" and re.fullmatch(r"(IC|IM)[0-9]{4}", code):
+        key = "future"
+    elif row.get("kind", "option") == "option" and re.fullmatch(r"(?:510500P[0-9]{4}M[0-9]{5}|MO[0-9]{4}-P-[0-9]+)", code):
+        key = "MO" if code.startswith("MO") else "510500"
+    else:
+        return False
+    price, source = row["openprice"], row.get("source")
+    return (str(row.get("price_day")) == day.isoformat()
+            and isinstance(source, str) and source in _OPEN_SOURCES[key]
+            and math.isfinite(price) and price > 0
+            and set(row) <= {"contract", "security_id", "kind", "price_day", "openprice", "source"})
+
+
+def valid_monthly_quote(product, row, day):
+    price, source = row.get("close"), row.get("source")
+    if (not isinstance(source, str) or not source.strip()
+            or type(price) not in (int, float) or not math.isfinite(price) or price <= 0):
+        return False
+    if day < PRICE_EVIDENCE_FROM:
+        return _day(row.get("day")) == day
+    return (row.get("day") == day.isoformat() and source in _CLOSE_SOURCES[product]
+            and set(row) == {"contract", "security_id", "day", "source", "close"})
 
 
 def _next_session(day, is_session):
@@ -146,9 +195,8 @@ def _check_plan(product, signal, day, is_session, *, strict):
         if event.get("phase") != "close" or not isinstance(event.get("prices"), list):
             raise ValueError("月度Put无收盘证据")
         for row in event["prices"]:
-            key, price = (row["contract"], row.get("security_id")), row["close"]
-            if (key not in expected or _day(row["day"]) != day or not isinstance(row.get("source"), str) or not row["source"].strip()
-                    or type(price) not in (int, float) or not math.isfinite(price) or price <= 0):
+            key = row["contract"], row.get("security_id")
+            if key not in expected or not valid_monthly_quote(product, row, day):
                 raise ValueError("月度Put收盘报价错误")
             expected.remove(key)
         if expected:

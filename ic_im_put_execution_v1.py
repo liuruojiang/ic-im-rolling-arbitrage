@@ -7,6 +7,8 @@ from copy import deepcopy
 from datetime import date
 from typing import Any
 
+import ic_im_option_maintenance_notice as maintenance
+
 REVISION = "put_execution_order_and_short_basis_20261016_v1"
 EFFECTIVE_DATE = date(2026, 10, 16)
 OPEN_EVIDENCE_REVISION = "put_open_evidence_retry_20261021_v1"
@@ -116,6 +118,8 @@ def checked_prices(plan: dict, prices: list[dict], day: date) -> dict[tuple, flo
                 for r in plan["required_quotes"]}
     result = {}
     for row in prices:
+        if day >= maintenance.PRICE_EVIDENCE_FROM and not maintenance.valid_open_evidence(row, day):
+            raise RuntimeError("Put opening price or dated source is invalid")
         key = (row["contract"], row.get("security_id"), row.get("kind", "option"))
         if "monthly_cap_open_qty" in plan and (
                 isinstance(row.get("openprice"), bool) or not isinstance(row.get("openprice"), (int, float))
@@ -421,12 +425,9 @@ def project_monthly(product, anchor, event, day):
     prices = {}
     for row in event["prices"]:
         key = row["contract"], row.get("security_id")
-        value = row["close"]
-        if (key in prices or row["day"] != str(day) or not isinstance(row.get("source"), str)
-                or not row["source"].strip() or isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(float(value)) or float(value) <= 0):
-            raise RuntimeError("月度Put收盘价格缺失、重复或错日")
-        prices[key] = float(value)
+        if key in prices or row.get("day") != str(day) or not maintenance.valid_monthly_quote(product, row, day):
+            raise RuntimeError("月度Put收盘价格缺失、重复、错日或来源不符")
+        prices[key] = float(row["close"])
     if set(prices) != set(monthly_symbols(plan)):
         raise RuntimeError("月度Put旧新腿报价不完整")
     result = deepcopy(anchor)
