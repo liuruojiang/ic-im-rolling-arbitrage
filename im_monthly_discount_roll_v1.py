@@ -17,7 +17,14 @@ import numpy as np
 import pandas as pd
 import requests
 
-from ic_monthly_discount_roll_v1 import _decode_cffex_csv, fetch_csindex, third_friday
+from ic_monthly_discount_roll_v1 import (
+    _active_quotes,
+    _check_joint_coverage,
+    _checked_expiry,
+    _decode_cffex_csv,
+    fetch_csindex,
+    third_friday,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -201,10 +208,15 @@ def contract_code(month: pd.Timestamp) -> str:
 
 
 def build_cycles(futures: pd.DataFrame, end_date: pd.Timestamp) -> list[Cycle]:
-    front_end_month = end_date.normalize().replace(day=1)
-    while third_friday(front_end_month) < end_date:
+    futures = futures.loc[futures["date"].le(end_date)]
+    sessions = pd.DatetimeIndex(futures["date"].unique()).sort_values()
+    first_month = pd.Timestamp("2022-08-01")
+    front_end_month = max(first_month, end_date.normalize().replace(day=1))
+    # A roll on the cutoff date uses both same-day settlements, even
+    # though the new contract earns its first return only next session.
+    while third_friday(front_end_month) <= end_date:
         front_end_month += pd.offsets.MonthBegin(1)
-    months = month_starts(pd.Timestamp("2022-08-01"), front_end_month)
+    months = month_starts(first_month, front_end_month)
     available = set(futures["contract"].unique())
     required = [contract_code(month) for month in months]
     missing = [contract for contract in required if contract not in available]
@@ -218,19 +230,8 @@ def build_cycles(futures: pd.DataFrame, end_date: pd.Timestamp) -> list[Cycle]:
         contract_rows = futures[futures["contract"].eq(contract)]
         observed_last = pd.Timestamp(contract_rows["date"].max())
         rule_date = third_friday(month)
-        is_last = idx == len(months) - 1
-        last_oi = float(contract_rows.loc[contract_rows["date"].eq(observed_last), "open_interest"].iloc[0])
-        complete = not is_last or (observed_last == end_date and rule_date <= end_date and last_oi == 0.0)
-        expected_expiry = observed_last if complete else rule_date
-        if complete and (
-            observed_last.year != month.year
-            or observed_last.month != month.month
-            or abs((observed_last - rule_date).days) > 7
-        ):
-            raise RuntimeError(
-                f"Completed {contract} has implausible official last date {observed_last.date()} "
-                f"versus third-Friday rule {rule_date.date()}"
-            )
+        complete = idx < len(months) - 1
+        expected_expiry = _checked_expiry(sessions, rule_date, observed_last, contract) if complete else rule_date
         exit_date = expected_expiry if complete else end_date
         dates = set(contract_rows["date"])
         if exit_date not in dates:
@@ -244,24 +245,21 @@ def build_cycles(futures: pd.DataFrame, end_date: pd.Timestamp) -> list[Cycle]:
 
 
 def build_futures_daily(futures: pd.DataFrame, cycles: list[Cycle]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    lookup = futures.set_index(["contract", "date"]).sort_index()
     daily_parts: list[pd.DataFrame] = []
     schedule_rows: list[dict[str, object]] = []
 
     for idx, cycle in enumerate(cycles):
-        rows = futures[
-            futures["contract"].eq(cycle.contract)
-            & futures["date"].between(cycle.entry_date, cycle.exit_date)
-        ].sort_values("date")
-        entry_settle = float(lookup.loc[(cycle.contract, cycle.entry_date), "settle"])
-        exit_settle = float(lookup.loc[(cycle.contract, cycle.exit_date), "settle"])
+        rows = _active_quotes(futures, cycle.contract, cycle.entry_date, cycle.exit_date)
+        entry_settle = float(rows["settle"].iloc[0])
+        exit_settle = float(rows["settle"].iloc[-1])
         segment = rows[["date", "contract", "settle", "close", "volume", "open_interest"]].copy()
-        segment["im_gross_ret"] = segment["settle"].pct_change()
+        segment["im_gross_ret"] = segment["settle"].pct_change(fill_method=None)
         if idx == 0:
             segment.loc[segment.index[0], "im_gross_ret"] = 0.0
         else:
             segment = segment.iloc[1:].copy()
-        daily_parts.append(segment)
+        if not segment.empty:  # A cutoff-day roll has no next-session P&L yet.
+            daily_parts.append(segment)
         schedule_rows.append(
             {
                 "contract": cycle.contract,
@@ -319,8 +317,16 @@ def merge_indices(
     if daily.empty or len(daily) != len(futures_daily):
         raise RuntimeError(f"Index alignment removed {len(futures_daily) - len(daily)} IM trading dates")
 
-    daily["csi1000_price_ret"] = daily["csi1000_price_close"].pct_change().fillna(0.0)
-    daily["csi1000_tri_ret"] = daily["csi1000_tri_close"].pct_change().fillna(0.0)
+    _check_joint_coverage(futures_dates, price_dates, tri_dates)
+    for kind in ("price", "tri"):
+        closes = pd.to_numeric(daily[f"csi1000_{kind}_close"], errors="coerce")
+        invalid = closes.isna() | ~np.isfinite(closes) | closes.le(0)
+        if invalid.any():
+            day = daily.loc[invalid, "date"].iloc[0]
+            raise RuntimeError(f"Invalid CSI 1000 {kind} close on {day.date()}")
+        returns = closes.pct_change(fill_method=None)
+        returns.iloc[0] = 0.0
+        daily[f"csi1000_{kind}_ret"] = returns
     daily["gross_vs_price_ret"] = (1.0 + daily["im_gross_ret"]) / (1.0 + daily["csi1000_price_ret"]) - 1.0
     daily["net_vs_price_ret"] = (1.0 + daily["im_net_ret"]) / (1.0 + daily["csi1000_price_ret"]) - 1.0
     daily["gross_vs_tri_ret"] = (1.0 + daily["im_gross_ret"]) / (1.0 + daily["csi1000_tri_ret"]) - 1.0
