@@ -220,11 +220,93 @@ def third_friday(month: pd.Timestamp) -> pd.Timestamp:
     return pd.Timestamp(year=month.year, month=month.month, day=fridays[2])
 
 
+def _checked_expiry(
+    sessions: pd.DatetimeIndex, rule_date: pd.Timestamp, observed_last: pd.Timestamp, contract: str
+) -> pd.Timestamp:
+    # A missing last quote must not move expiry to the prior session.
+    # All contracts provide the exchange calendar, including holiday deferrals.
+    pos = sessions.searchsorted(rule_date)
+    if pos == len(sessions) or observed_last != sessions[pos] or (observed_last - rule_date).days > 7:
+        raise RuntimeError(
+            f"Invalid expiry settlement date for {contract}: {observed_last.date()} "
+            f"versus third-Friday rule {rule_date.date()}"
+        )
+    return observed_last
+
+
+def _check_settlement_continuity(futures: pd.DataFrame, rows: pd.DataFrame, contract: str) -> None:
+    # A whole missing session can disappear from both indices and every
+    # contract. A reference-price correction alone is only a diagnostic.
+    if "pre_settle" not in rows:
+        return
+    reported = pd.to_numeric(rows["pre_settle"], errors="coerce")
+    mismatch = (reported - rows["settle"].shift()).abs().gt(1e-8)
+    for i in rows.index[mismatch & reported.gt(0) & np.isfinite(reported)]:
+        previous, current = rows.at[i - 1, "date"], rows.at[i, "date"]
+        if np.busday_count(previous.date(), current.date()) <= 1:
+            continue
+        # Require independent confirmation from another contract of this
+        # product. Never use ambiguous or invalid quotes as evidence.
+        pair = futures.loc[futures["date"].isin([previous, current])]
+        pair = pair[pair["contract"].str.fullmatch(rf"{contract[:2]}\d{{4}}", na=False)]
+        pair = pair[pair["contract"] != contract].drop_duplicates(["contract", "date"], keep=False)
+        pair = pair.set_index("contract")
+        prior = pair.loc[pair["date"] == previous, ["settle"]]
+        now = pair.loc[pair["date"] == current, ["pre_settle", "settle"]]
+        quotes = prior.join(now, how="inner", rsuffix="_current")
+        if quotes.empty:
+            continue
+        quotes = quotes.apply(pd.to_numeric, errors="coerce").dropna()
+        valid = (np.isfinite(quotes) & quotes.gt(0)).all(axis=1)
+        if (valid & (quotes["settle"] - quotes["pre_settle"]).abs().gt(1e-8)).any():
+            raise RuntimeError(
+                f"Settlement discontinuity across multiple contracts including {contract} "
+                f"between {previous.date()} and {current.date()}. Check for missing sessions."
+            )
+
+
+def _active_quotes(
+    futures: pd.DataFrame, contract: str, entry: pd.Timestamp, exit_date: pd.Timestamp
+) -> pd.DataFrame:
+    # This entry point also accepts prepared frames with non-unique row labels.
+    active = futures["date"].between(entry, exit_date)
+    rows = futures[active & futures["contract"].eq(contract)].sort_values("date").reset_index(drop=True)
+    if rows["date"].duplicated().any():
+        raise RuntimeError(f"Duplicate settlement date for {contract}")
+    observed = pd.Index(futures.loc[active, "date"].unique()).union(pd.Index([entry, exit_date]))
+    missing = observed.difference(rows["date"])
+    if not missing.empty:
+        raise RuntimeError(f"Missing settlement for {contract} on {missing.min().date()}")
+    prices = pd.to_numeric(rows["settle"], errors="coerce")
+    invalid = prices.isna() | ~np.isfinite(prices) | prices.le(0)
+    if invalid.any():
+        raise RuntimeError(f"Invalid settlement for {contract} on {rows.loc[invalid, 'date'].iloc[0].date()}")
+    rows["settle"] = prices
+    _check_settlement_continuity(futures, rows, contract)
+    return rows
+
+
+def _check_joint_coverage(
+    futures_dates: set[pd.Timestamp], price_dates: set[pd.Timestamp], tri_dates: set[pd.Timestamp]
+) -> None:
+    # Both frozen CSI 500 feeds also publish 2018-06-18, a non-session in
+    # the CFFEX archive. Keep that row in the alignment diagnostics only.
+    first, last = min(futures_dates), max(futures_dates)
+    for day in sorted((price_dates | tri_dates) - futures_dates):
+        if first < day < last and day.weekday() < 5 and day != pd.Timestamp("2018-06-18"):
+            raise RuntimeError(f"Missing futures settlement date reported by an index: {day.date()}")
+
+
 def build_cycles(futures: pd.DataFrame, end_date: pd.Timestamp) -> list[Cycle]:
-    front_end_month = end_date.normalize().replace(day=1)
-    while third_friday(front_end_month) < end_date:
+    futures = futures.loc[futures["date"].le(end_date)]
+    sessions = pd.DatetimeIndex(futures["date"].unique()).sort_values()
+    first_month = pd.Timestamp("2015-05-01")
+    front_end_month = max(first_month, end_date.normalize().replace(day=1))
+    # A roll on the cutoff date uses both same-day settlements, even
+    # though the new contract earns its first return only next session.
+    while third_friday(front_end_month) <= end_date:
         front_end_month += pd.offsets.MonthBegin(1)
-    months = month_starts(pd.Timestamp("2015-05-01"), front_end_month)
+    months = month_starts(first_month, front_end_month)
     available = set(futures["contract"].unique())
     required = [contract_code(month) for month in months]
     missing = [contract for contract in required if contract not in available]
@@ -237,24 +319,9 @@ def build_cycles(futures: pd.DataFrame, end_date: pd.Timestamp) -> list[Cycle]:
         contract = contract_code(month)
         contract_rows = futures[futures["contract"].eq(contract)]
         observed_last = pd.Timestamp(contract_rows["date"].max())
-        raw_third_friday = third_friday(month)
-        is_last_cycle = idx == len(months) - 1
-        last_open_interest = float(contract_rows.loc[contract_rows["date"].eq(observed_last), "open_interest"].iloc[0])
-        complete = not is_last_cycle or (
-            observed_last == end_date
-            and raw_third_friday <= end_date
-            and last_open_interest == 0.0
-        )
-        expected = observed_last if complete else raw_third_friday
-        if complete and (
-            observed_last.year != month.year
-            or observed_last.month != month.month
-            or abs((observed_last - raw_third_friday).days) > 7
-        ):
-            raise RuntimeError(
-                f"Completed contract {contract} has implausible official last date {observed_last.date()} "
-                f"versus rule date {raw_third_friday.date()}"
-            )
+        rule_date = third_friday(month)
+        complete = idx < len(months) - 1
+        expected = _checked_expiry(sessions, rule_date, observed_last, contract) if complete else rule_date
         exit_date = expected if complete else end_date
         if exit_date not in set(contract_rows["date"]):
             raise RuntimeError(f"No settlement for {contract} on exit/mark date {exit_date.date()}")
@@ -275,25 +342,21 @@ def build_cycles(futures: pd.DataFrame, end_date: pd.Timestamp) -> list[Cycle]:
 
 
 def build_futures_daily(futures: pd.DataFrame, cycles: list[Cycle]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    contract_lookup = futures.set_index(["contract", "date"]).sort_index()
     daily_parts: list[pd.DataFrame] = []
     schedule_rows: list[dict[str, object]] = []
 
     for idx, cycle in enumerate(cycles):
-        contract_rows = futures[
-            futures["contract"].eq(cycle.contract)
-            & futures["date"].between(cycle.entry_date, cycle.exit_date)
-        ].sort_values("date")
-        entry_settle = float(contract_lookup.loc[(cycle.contract, cycle.entry_date), "settle"])
-        exit_settle = float(contract_lookup.loc[(cycle.contract, cycle.exit_date), "settle"])
+        contract_rows = _active_quotes(futures, cycle.contract, cycle.entry_date, cycle.exit_date)
+        entry_settle = float(contract_rows["settle"].iloc[0])
+        exit_settle = float(contract_rows["settle"].iloc[-1])
         segment = contract_rows[["date", "contract", "settle", "close", "volume", "open_interest"]].copy()
-        segment["ic_gross_ret"] = segment["settle"].pct_change()
+        segment["ic_gross_ret"] = segment["settle"].pct_change(fill_method=None)
         if idx == 0:
             segment.loc[segment.index[0], "ic_gross_ret"] = 0.0
         else:
-            segment.loc[segment.index[0], "ic_gross_ret"] = segment.iloc[0]["settle"] / entry_settle - 1.0
             segment = segment.iloc[1:].copy()
-        daily_parts.append(segment)
+        if not segment.empty:  # A cutoff-day roll has no next-session P&L yet.
+            daily_parts.append(segment)
         schedule_rows.append(
             {
                 "contract": cycle.contract,
@@ -363,14 +426,19 @@ def merge_indices(
     daily = futures_daily.merge(price, on="date", how="inner", validate="one_to_one")
     daily = daily.merge(tri, on="date", how="inner", validate="one_to_one")
     daily = daily.sort_values("date").reset_index(drop=True)
-    if daily.empty:
-        raise RuntimeError("No common dates among IC, CSI 500 price index, and CSI 500 total-return index")
-    expected_futures = futures_daily[futures_daily["date"].between(daily["date"].min(), daily["date"].max())]
-    if len(daily) != len(expected_futures):
-        raise RuntimeError(f"Index alignment removed {len(expected_futures) - len(daily)} IC trading dates")
+    if daily.empty or len(daily) != len(futures_daily):
+        raise RuntimeError(f"Index alignment removed {len(futures_daily) - len(daily)} IC trading dates")
 
-    daily["csi500_price_ret"] = daily["csi500_price_close"].pct_change().fillna(0.0)
-    daily["csi500_tri_ret"] = daily["csi500_tri_close"].pct_change().fillna(0.0)
+    _check_joint_coverage(futures_dates, price_dates, tri_dates)
+    for kind in ("price", "tri"):
+        closes = pd.to_numeric(daily[f"csi500_{kind}_close"], errors="coerce")
+        invalid = closes.isna() | ~np.isfinite(closes) | closes.le(0)
+        if invalid.any():
+            day = daily.loc[invalid, "date"].iloc[0]
+            raise RuntimeError(f"Invalid CSI 500 {kind} close on {day.date()}")
+        returns = closes.pct_change(fill_method=None)
+        returns.iloc[0] = 0.0
+        daily[f"csi500_{kind}_ret"] = returns
     daily["gross_vs_price_ret"] = (1.0 + daily["ic_gross_ret"]) / (1.0 + daily["csi500_price_ret"]) - 1.0
     daily["net_vs_price_ret"] = (1.0 + daily["ic_net_ret"]) / (1.0 + daily["csi500_price_ret"]) - 1.0
     daily["gross_vs_tri_ret"] = (1.0 + daily["ic_gross_ret"]) / (1.0 + daily["csi500_tri_ret"]) - 1.0
